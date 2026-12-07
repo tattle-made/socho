@@ -1,5 +1,102 @@
 defmodule Socho.Studies.JsGenerator do
-  @moduledoc "Generates jsPsych HTML page assets from a Study with preloaded trials."
+  @moduledoc """
+  Generates jsPsych HTML page assets from a Study with preloaded trials.
+
+  Given a study whose `trials` field has been populated as a nested tree, this
+  module produces three assets that are embedded into the experiment HTML page:
+
+  - `required_stylesheets/1` — CSS `<link>` paths
+  - `required_scripts/1` — JS `<script src>` paths
+  - `generate_inline_js/1` — the inline `<script>` block that initialises and
+    runs the jsPsych experiment
+
+  ## The trial tree
+
+  Trials are stored flat in the database but assembled into a tree via the
+  `children` virtual field before being passed here. Each node has a
+  `node_type` that controls how it is emitted:
+
+  | `node_type`             | Description |
+  |-------------------------|-------------|
+  | `"trial"`               | Leaf node — one jsPsych plugin call |
+  | `"timeline"`            | Container — supports `repetitions`, `randomize_order`, `timeline_variables`, conditional/loop functions |
+  | `"template_group"`      | Plain container — no extra config; used by study builder templates |
+  | `"counterbalanced_group"` | Randomly picks one group of children at runtime to counterbalance trial order across participants |
+
+  ## JS variable naming
+
+  The emitter walks the tree depth-first, assigning sequential names. Leaf
+  trials become `trial{n}`; any container becomes `timeline{n}`. The counter
+  threads through every recursive call so names are globally unique within the
+  page.
+
+  Plugin names map to jsPsych constructor variables by capitalising each
+  hyphen-separated segment:
+
+      "html-keyboard-response"  →  jsPsychHtmlKeyboardResponse
+      "survey"                  →  jsPsychSurvey
+
+  The `"pairwise-compare"` plugin is special: it is a synthetic type that
+  expands into a `jsPsychMultiImageSelect` IIFE at emit time.
+
+  ## Example
+
+      study = %{
+        trials: [
+          %Trial{
+            node_type: "timeline",
+            plugin: nil,
+            config: %{"repetitions" => 2},
+            extensions: %{},
+            children: [
+              %Trial{
+                node_type: "trial",
+                plugin: "image-keyboard-response",
+                config: %{"stimulus" => "cat.jpg", "choices" => ["f", "j"]},
+                extensions: %{},
+                children: []
+              },
+              %Trial{
+                node_type: "trial",
+                plugin: "html-keyboard-response",
+                config: %{"stimulus" => "<p>Done</p>"},
+                extensions: %{},
+                children: []
+              }
+            ]
+          }
+        ]
+      }
+
+      JsGenerator.required_stylesheets(study)
+      #=> ["/vendor/jspsych/jspsych.css"]
+
+      JsGenerator.required_scripts(study)
+      #=> ["/vendor/jspsych/jspsych.js",
+      #    "/vendor/jspsych/image-keyboard-response.js",
+      #    "/vendor/jspsych/html-keyboard-response.js"]
+
+      JsGenerator.generate_inline_js(study)
+      # (boilerplate omitted)
+      #=> ...
+      #   const trial2 = {
+      #     type: jsPsychImageKeyboardResponse,
+      #     stimulus: `cat.jpg`,
+      #     choices: [`f`, `j`],
+      #   };
+      #   const trial3 = {
+      #     type: jsPsychHtmlKeyboardResponse,
+      #     stimulus: `<p>Done</p>`,
+      #   };
+      #   const timeline1 = {
+      #     timeline: [trial2, trial3],
+      #     repetitions: 2,
+      #   };
+      #   jsPsych.run([timeline1]);
+
+  See `docs/dev-guides/05-js-generator.md` for full worked examples of every
+  node type.
+  """
 
   alias Socho.Studies.Registry
 
@@ -127,6 +224,9 @@ defmodule Socho.Studies.JsGenerator do
     ["#{@jspsych_base}/jspsych.js"] ++ extension_scripts ++ plugins
   end
 
+  @doc """
+  Generates the JS code (a valid JSPsych experiment) that is sent to the Participant
+  """
   def generate_inline_js(study) do
     tsb_layouts = collect_tsb_layouts(study.trials)
     {_, declarations, root_var_names} = emit_nodes(study.trials, 1)
@@ -250,44 +350,73 @@ defmodule Socho.Studies.JsGenerator do
     end
   end
 
-  defp collect_plugins(nodes) do
+  @doc """
+  Collect names of jspsych plugins used in the Trial Tree
+  """
+  def collect_plugins(nodes) do
     Enum.flat_map(nodes, fn node ->
       child_plugins = collect_plugins(node.children || [])
-      if node.plugin, do: [node.plugin | child_plugins], else: child_plugins
+      own =
+        case node.plugin do
+          "pairwise-compare" -> ["multi-image-select"]
+          p when not is_nil(p) -> [p]
+          _ -> []
+        end
+      own ++ child_plugins
     end)
   end
 
-  defp emit_nodes(nodes, counter) do
+  def emit_nodes(nodes, counter) do
     Enum.reduce(nodes, {counter, [], []}, fn node, {cnt, all_decls, all_var_names} ->
       {new_cnt, node_decls, var_name} = emit_node(node, cnt)
       {new_cnt, all_decls ++ node_decls, all_var_names ++ [var_name]}
     end)
   end
 
-  defp emit_node(%{node_type: "counterbalanced_group"} = node, counter) do
+  def emit_node(%{node_type: "counterbalanced_group"} = node, counter) do
     var_name = "timeline#{counter}"
     children = node.children || []
-    split = get_in(node.config || %{}, ["split"]) || div(length(children), 2)
-    {version_a_children, version_b_children} = Enum.split(children, split)
+    config = node.config || %{}
 
-    {counter_a, version_a_decls, version_a_vars} = emit_nodes(version_a_children, counter + 1)
-    {counter_b, version_b_decls, version_b_vars} = emit_nodes(version_b_children, counter_a)
+    groups =
+      case get_in(config, ["group_sizes"]) do
+        sizes when is_list(sizes) ->
+          {groups, _} =
+            Enum.map_reduce(sizes, children, fn size, remaining ->
+              Enum.split(remaining, size)
+            end)
+          groups
 
-    version_a_js = Enum.join(version_a_vars, ", ")
-    version_b_js = Enum.join(version_b_vars, ", ")
+        _ ->
+          split = get_in(config, ["split"]) || div(length(children), 2)
+          {a, b} = Enum.split(children, split)
+          [a, b]
+      end
+
+    {final_counter, all_decls, group_var_lists} =
+      Enum.reduce(groups, {counter + 1, [], []}, fn group_children, {cnt, decls, var_lists} ->
+        {new_cnt, group_decls, group_vars} = emit_nodes(group_children, cnt)
+        {new_cnt, decls ++ group_decls, var_lists ++ [group_vars]}
+      end)
+
+    versions_js =
+      group_var_lists
+      |> Enum.map(fn vars -> "[#{Enum.join(vars, ", ")}]" end)
+      |> Enum.join(",\n      ")
 
     own_decl = """
     const #{var_name} = (function() {
-      const versionA = [#{version_a_js}];
-      const versionB = [#{version_b_js}];
-      return Math.random() < 0.5 ? { timeline: versionA } : { timeline: versionB };
+      const versions = [
+        #{versions_js}
+      ];
+      return { timeline: versions[Math.floor(Math.random() * versions.length)] };
     })();\
     """
 
-    {counter_b, version_a_decls ++ version_b_decls ++ [own_decl], var_name}
+    {final_counter, all_decls ++ [own_decl], var_name}
   end
 
-  defp emit_node(%{node_type: "template_group"} = node, counter) do
+  def emit_node(%{node_type: "template_group"} = node, counter) do
     var_name = "timeline#{counter}"
     {new_counter, child_decls, child_var_names} = emit_nodes(node.children || [], counter + 1)
     children_js = Enum.join(child_var_names, ", ")
@@ -295,7 +424,7 @@ defmodule Socho.Studies.JsGenerator do
     {new_counter, child_decls ++ [own_decl], var_name}
   end
 
-  defp emit_node(%{node_type: "timeline"} = node, counter) do
+  def emit_node(%{node_type: "timeline"} = node, counter) do
     var_name = "timeline#{counter}"
     {new_counter, child_decls, child_var_names} = emit_nodes(node.children || [], counter + 1)
     children_js = Enum.join(child_var_names, ", ")
@@ -304,7 +433,61 @@ defmodule Socho.Studies.JsGenerator do
     {new_counter, child_decls ++ [own_decl], var_name}
   end
 
-  defp emit_node(node, counter) do
+  def emit_node(%{plugin: "pairwise-compare"} = node, counter) do
+    var_name = "timeline#{counter}"
+    config = node.config || %{}
+    pairs = config["pairs"] || []
+    image_width = config["image_width"] || 300
+    image_height = config["image_height"] || 300
+    prompt = config["prompt"]
+    data_tag = config["data_tag"]
+    randomize_pairs = Map.get(config, "randomize_pairs", true)
+
+    pairs_js = Jason.encode!(pairs)
+
+    prompt_js =
+      if prompt && prompt != "",
+        do: "`#{String.replace(prompt, "`", "\\`")}`",
+        else: "null"
+
+    data_js =
+      if data_tag && data_tag != "" do
+        escaped = String.replace(data_tag, "`", "\\`")
+        "        data: { data_tag: `#{escaped}` },\n"
+      else
+        ""
+      end
+
+    ordered_pairs_js =
+      if randomize_pairs do
+        "jsPsych.randomization.shuffle(_pairs.slice())"
+      else
+        "_pairs.slice()"
+      end
+
+    own_decl = """
+    const #{var_name} = (function() {
+      var _pairs = #{pairs_js};
+      var _shuffled = #{ordered_pairs_js};
+      var _timeline_vars = _shuffled.map(function(pair) { return { _pw_images: pair }; });
+      return {
+        timeline: [{
+          type: jsPsychMultiImageSelect,
+          images: jsPsych.timelineVariable('_pw_images'),
+          columns: 2,
+          image_width: #{image_width},
+          image_height: #{image_height},
+          prompt: #{prompt_js},
+    #{data_js}    }],
+        timeline_variables: _timeline_vars,
+      };
+    })();\
+    """
+
+    {counter + 1, [own_decl], var_name}
+  end
+
+  def emit_node(node, counter) do
     var_name = "trial#{counter}"
     data_tag = node.config["data_tag"]
     clean_config = Map.delete(node.config, "data_tag")
@@ -313,7 +496,7 @@ defmodule Socho.Studies.JsGenerator do
     data_tag_js =
       if data_tag && data_tag != "" do
         escaped = String.replace(data_tag, "`", "\\`")
-        "  data: { tag: `#{escaped}` },\n"
+        "  data: { data_tag: `#{escaped}` },\n"
       else
         ""
       end
@@ -351,10 +534,14 @@ defmodule Socho.Studies.JsGenerator do
         do: "\n  data: #{value_to_js(config["data"])},",
         else: nil
       ),
-      if(config["conditional_function"] not in [nil, ""],
-        do: "\n  conditional_function: function() {\n#{indent_js_body(config["conditional_function"])}\n  },",
-        else: nil
-      ),
+      (case skip_unless_to_js(config["skip_unless"]) do
+        nil ->
+          if config["conditional_function"] not in [nil, ""],
+            do: "\n  conditional_function: function() {\n#{indent_js_body(config["conditional_function"])}\n  },",
+            else: nil
+        body ->
+          "\n  conditional_function: function() {\n#{indent_js_body(body)}\n  },"
+      end),
       if(config["loop_function"] not in [nil, ""],
         do: "\n  loop_function: function(data) {\n#{indent_js_body(config["loop_function"])}\n  },",
         else: nil
@@ -363,6 +550,54 @@ defmodule Socho.Studies.JsGenerator do
     |> Enum.reject(&is_nil/1)
     |> Enum.join("")
   end
+
+  defp skip_unless_to_js(%{"mode" => "gui", "conditions" => [_ | _] = conditions} = su) do
+    join = if su["join"] == "OR", do: " || ", else: " && "
+
+    indexed = Enum.with_index(conditions)
+
+    fetches =
+      Enum.map_join(indexed, "\n", fn {cond, i} ->
+        tag = Jason.encode!(cond["tag"] || "")
+        "const _su#{i} = jsPsych.data.get().filter({data_tag: #{tag}}).last(1).values()[0];"
+      end)
+
+    exprs =
+      Enum.map(indexed, fn {cond, i} ->
+        var = "_su#{i}"
+        field = cond["field"] || "response"
+        question = cond["question"]
+        op = cond["op"] || "eq"
+        val = cond["value"] || ""
+        negate = cond["negate"] == true
+
+        # When a specific survey question is selected, access response.questionName
+        access =
+          if field == "response" && question && question != "" do
+            "#{var}.response && #{var}.response[#{Jason.encode!(question)}]"
+          else
+            "#{var}.#{field}"
+          end
+
+        inner =
+          case op do
+            "eq" -> "#{var} && #{access} === #{Jason.encode!(val)}"
+            "neq" -> "#{var} && #{access} !== #{Jason.encode!(val)}"
+            "contains" -> "#{var} && String(#{access}).includes(#{Jason.encode!(val)})"
+            "is_true" -> "#{var} && #{access} === true"
+            "is_false" -> "#{var} && #{access} === false"
+            "lt" -> "#{var} && #{access} < #{val}"
+            "gt" -> "#{var} && #{access} > #{val}"
+            _ -> "false"
+          end
+
+        if negate, do: "!(#{inner})", else: inner
+      end)
+
+    "#{fetches}\nreturn #{Enum.join(exprs, join)};"
+  end
+
+  defp skip_unless_to_js(_), do: nil
 
   defp indent_js_body(body) do
     body
@@ -374,22 +609,144 @@ defmodule Socho.Studies.JsGenerator do
   defp config_to_js(config, _plugin) when map_size(config) == 0, do: ""
 
   defp config_to_js(config, "survey") do
+    survey_json = config["survey_json"] || %{}
+    elements = survey_json["elements"] || []
+
+    {dynamic_elements, _} =
+      Enum.split_with(elements, fn el ->
+        is_binary(el["dyn_source_tag"]) and el["dyn_source_tag"] != ""
+      end)
+
+    clean_elements =
+      Enum.map(elements, fn el ->
+        Map.drop(el, ["dyn_source_tag", "dyn_source_question", "dyn_source_columns", "static_columns"])
+      end)
+
+    word_limits =
+      clean_elements
+      |> Enum.filter(fn el -> el["minWords"] || el["maxWords"] end)
+      |> Enum.into(%{}, fn el ->
+        {el["name"], %{"min" => el["minWords"] || 0, "max" => el["maxWords"] || 0}}
+      end)
+
+    clean_survey_json =
+      survey_json
+      |> Map.put("elements", clean_elements)
+      |> Map.put_new("widthMode", "responsive")
+
+    clean_config = Map.put(config, "survey_json", clean_survey_json)
+
     params_js =
-      config
+      clean_config
       |> Enum.map(fn {key, val} -> "  #{key}: #{value_to_js(val)}," end)
       |> Enum.join("\n")
 
+    word_count_js =
+      if map_size(word_limits) > 0 do
+        limits = Jason.encode!(word_limits)
+        """
+            var _wl = #{limits};
+            survey.onValidateQuestion.add(function(s, opts) {
+              var _l = _wl[opts.name];
+              if (!_l || !opts.value) return;
+              var _words = opts.value.trim().split(/\\s+/).filter(function(w) { return w.length > 0; });
+              if (_l.min > 0 && _words.length < _l.min) {
+                opts.error = "Please enter at least " + _l.min + (_l.min === 1 ? " word." : " words.");
+              } else if (_l.max > 0 && _words.length > _l.max) {
+                opts.error = "Please enter no more than " + _l.max + (_l.max === 1 ? " word." : " words.");
+              }
+            });
+        """
+      else
+        ""
+      end
+
     survey_fn = """
       survey_function: function(survey) {
-        survey.onTextMarkdown.add(function(s, opts) { opts.html = opts.text; });
+        #{String.trim(word_count_js)}
+        survey.onTextMarkdown.add(function(s, opts) {
+          opts.html = opts.text
+            .replace(/<\\/p>\\s*<p[^>]*>/gi, '<br><br>')
+            .replace(/<p[^>]*>/gi, '')
+            .replace(/<\\/p>/gi, '');
+        });
+        survey.onAfterRenderSurvey.add(function(s) {
+          s.applyTheme({
+            themeName: "contrast",
+            colorPalette: "light",
+            isPanelless: true,
+            cssVariables: {
+              "--sjs-questionpanel-backcolor": "rgb(255, 255, 255)",
+              "--sjs-general-backcolor-dim": "rgb(252, 252, 252)",
+              "--sjs-shadow-inner": "inset 0px 0px 0px 1px #DCDCDC",
+              "--sjs-editorpanel-backcolor": "#F5F5F5",
+              "--sjs-font-questiontitle-color": "#333333"
+            }
+          });
+        });
       },
     """
 
-    params_js <> "\n" <> survey_fn
+    on_start_js =
+      if dynamic_elements != [] do
+        patches =
+          Enum.map_join(dynamic_elements, "\n", fn el ->
+            tag = Jason.encode!(el["dyn_source_tag"])
+            question = Jason.encode!(el["dyn_source_question"] || "")
+            scale = Jason.encode!(el["dyn_source_columns"] || [])
+            q_name = Jason.encode!(el["name"] || "")
+
+            "    (function() {\n" <>
+            "      var _src = jsPsych.data.get().filter({data_tag: #{tag}}).last(1).values()[0];\n" <>
+            "      var _resp = _src && _src.response && _src.response[#{question}];\n" <>
+            "      var _scale = #{scale};\n" <>
+            "      var _dyn = [];\n" <>
+            "      if (_resp) {\n" <>
+            "        if (_scale.length > 0) {\n" <>
+            "          for (var _i = 0; _i < _scale.length && _dyn.length < 4; _i++) {\n" <>
+            "            var _col = _scale[_i];\n" <>
+            "            var _cands = [];\n" <>
+            "            Object.keys(_resp).forEach(function(row) {\n" <>
+            "              var v = _resp[row];\n" <>
+            "              if (v === _col || (Array.isArray(v) && v.indexOf(_col) > -1) || (v && typeof v === 'object' && !Array.isArray(v) && v[_col] === true)) _cands.push(row);\n" <>
+            "            });\n" <>
+            "            for (var _ci = _cands.length - 1; _ci > 0; _ci--) { var _ck = Math.floor(Math.random() * (_ci + 1)); var _ct = _cands[_ci]; _cands[_ci] = _cands[_ck]; _cands[_ck] = _ct; }\n" <>
+            "            _dyn = _dyn.concat(_cands.slice(0, 4 - _dyn.length));\n" <>
+            "          }\n" <>
+            "        } else {\n" <>
+            "          var _keys = Object.keys(_resp);\n" <>
+            "          for (var _fi = 0; _fi < _keys.length && _dyn.length < 4; _fi++) _dyn.push(_keys[_fi]);\n" <>
+            "        }\n" <>
+            "        for (var _j = _dyn.length - 1; _j > 0; _j--) {\n" <>
+            "          var _k = Math.floor(Math.random() * (_j + 1));\n" <>
+            "          var _t = _dyn[_j]; _dyn[_j] = _dyn[_k]; _dyn[_k] = _t;\n" <>
+            "        }\n" <>
+            "      }\n" <>
+            "      var _static = #{Jason.encode!(el["static_columns"] || [])};\n" <>
+            "      var _el = trial.survey_json.elements.find(function(e) { return e.name === #{q_name}; });\n" <>
+            (cond do
+              el["type"] == "matrixdropdown" and el["inputType"] == "number" ->
+                min_js = if el["min"] != nil, do: ", min: #{el["min"]}", else: ""
+                max_js = if el["max"] != nil, do: ", max: #{el["max"]}", else: ""
+                "      if (_el) _el.columns = _static.map(function(n){return{name:n,title:n,cellType:\"text\",inputType:\"number\"#{min_js}#{max_js}};}).concat(_dyn.map(function(n){return{name:n,title:n,cellType:\"text\",inputType:\"number\"#{min_js}#{max_js}};}));\n"
+              el["type"] == "matrixdropdown" ->
+                "      if (_el) _el.columns = _static.map(function(n){return{name:n,title:n};}).concat(_dyn.map(function(n){return{name:n,title:n};}));\n"
+              true ->
+                "      if (_el) _el.columns = _static.concat(_dyn);\n"
+            end) <>
+            "    })();"
+          end)
+
+        "  on_start: function(trial) {\n#{patches}\n  },\n"
+      else
+        ""
+      end
+
+    params_js <> "\n" <> survey_fn <> on_start_js
   end
 
   defp config_to_js(config, _plugin) do
-    {fn_entries, normal_entries} = Map.split(config, ["stimulus_function"])
+    {fn_entries, normal_entries} = Map.split(config, ["stimulus_function", "on_finish_function"])
 
     normal_js =
       normal_entries
@@ -398,8 +755,11 @@ defmodule Socho.Studies.JsGenerator do
 
     fn_js =
       fn_entries
-      |> Enum.map(fn {_key, body} ->
-        "  stimulus: function() {\n#{indent_js_body(body)}\n  },"
+      |> Enum.map(fn
+        {"stimulus_function", body} ->
+          "  stimulus: function() {\n#{indent_js_body(body)}\n  },"
+        {"on_finish_function", body} ->
+          "  on_finish: function(data) {\n#{indent_js_body(body)}\n  },"
       end)
       |> Enum.join("\n")
 

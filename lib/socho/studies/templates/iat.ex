@@ -8,34 +8,14 @@ defmodule Socho.Studies.Templates.Iat do
       description:
         "7-block IAT measuring implicit associations between two categories and two attributes using image stimuli.",
       variables: [
-        %{key: "cat1_label", label: "Category 1 label", type: :text, default: "Category A"},
-        %{
-          key: "cat1_images",
-          label: "Category 1 stimuli (one image URL or word per line)",
-          type: :text,
-          default: "https://example.com/cat1_1.jpg\nhttps://example.com/cat1_2.jpg"
-        },
-        %{key: "cat2_label", label: "Category 2 label", type: :text, default: "Category B"},
-        %{
-          key: "cat2_images",
-          label: "Category 2 stimuli (one image URL or word per line)",
-          type: :text,
-          default: "https://example.com/cat2_1.jpg\nhttps://example.com/cat2_2.jpg"
-        },
-        %{key: "att1_label", label: "Attribute 1 label", type: :text, default: "Pleasant"},
-        %{
-          key: "att1_images",
-          label: "Attribute 1 stimuli (one image URL or word per line)",
-          type: :text,
-          default: "Pleasant\nJoyful\nHappy"
-        },
-        %{key: "att2_label", label: "Attribute 2 label", type: :text, default: "Unpleasant"},
-        %{
-          key: "att2_images",
-          label: "Attribute 2 stimuli (one image URL or word per line)",
-          type: :text,
-          default: "Unpleasant\nSad\nAngry"
-        },
+        %{key: "cat1_label", label: "Label", type: :string, group: "Categories", section: "Category 1", default: "Category A"},
+        %{key: "cat1_images", label: "Stimuli", type: :list, group: "Categories", section: "Category 1", default: ["https://example.com/cat1_1.jpg", "https://example.com/cat1_2.jpg"]},
+        %{key: "cat2_label", label: "Label", type: :string, group: "Categories", section: "Category 2", default: "Category B"},
+        %{key: "cat2_images", label: "Stimuli", type: :list, group: "Categories", section: "Category 2", default: ["https://example.com/cat2_1.jpg", "https://example.com/cat2_2.jpg"]},
+        %{key: "att1_label", label: "Label", type: :string, group: "Attributes", section: "Attribute 1", default: "Pleasant"},
+        %{key: "att1_images", label: "Stimuli", type: :list, group: "Attributes", section: "Attribute 1", default: ["Pleasant", "Joyful", "Happy"]},
+        %{key: "att2_label", label: "Label", type: :string, group: "Attributes", section: "Attribute 2", default: "Unpleasant"},
+        %{key: "att2_images", label: "Stimuli", type: :list, group: "Attributes", section: "Attribute 2", default: ["Unpleasant", "Sad", "Angry"]},
         %{
           key: "instructions_html",
           label: "General instructions",
@@ -51,20 +31,23 @@ defmodule Socho.Studies.Templates.Iat do
         att2_label = Map.get(vars, "att2_label", "Unpleasant")
         instructions = Map.get(vars, "instructions_html", "")
 
-        parse_lines = fn text ->
-          text
-          |> String.split("\n")
-          |> Enum.map(&String.trim/1)
-          |> Enum.reject(&(&1 == ""))
+        to_list = fn val ->
+          cond do
+            is_list(val) -> Enum.reject(val, &(&1 == ""))
+            is_binary(val) -> val |> String.split("\n") |> Enum.map(&String.trim/1) |> Enum.reject(&(&1 == ""))
+            true -> []
+          end
         end
 
-        cat1_images = parse_lines.(Map.get(vars, "cat1_images", ""))
-        cat2_images = parse_lines.(Map.get(vars, "cat2_images", ""))
-        att1_images = parse_lines.(Map.get(vars, "att1_images", ""))
-        att2_images = parse_lines.(Map.get(vars, "att2_images", ""))
+        cat1_images = to_list.(Map.get(vars, "cat1_images", []))
+        cat2_images = to_list.(Map.get(vars, "cat2_images", []))
+        att1_images = to_list.(Map.get(vars, "att1_images", []))
+        att2_images = to_list.(Map.get(vars, "att2_images", []))
 
         is_url = fn item ->
-          String.starts_with?(item, "http://") or String.starts_with?(item, "https://")
+          String.starts_with?(item, "http://") or
+            String.starts_with?(item, "https://") or
+            String.starts_with?(item, "/uploads/")
         end
 
         to_stimulus = fn item ->
@@ -91,14 +74,7 @@ defmodule Socho.Studies.Templates.Iat do
               "response_ends_trial" => true,
               "enable_button_after" => 0
             },
-            extensions: %{
-              "touchscreen-buttons" => %{
-                "enabled" => true,
-                "buttons" => [
-                  %{"key" => "ArrowRight", "preset" => "fill_bottom", "label" => "", "color" => "#FF9B91"}
-                ]
-              }
-            },
+            extensions: %{},
             children: []
           }
         end
@@ -138,8 +114,8 @@ defmodule Socho.Studies.Templates.Iat do
                   "touchscreen-buttons" => %{
                     "enabled" => true,
                     "buttons" => [
-                      %{"key" => "e", "preset" => "left_middle",  "label" => "←", "color" => "#FF9B91"},
-                      %{"key" => "i", "preset" => "right_middle", "label" => "→", "color" => "#FF9B91"}
+                      %{"key" => "e", "preset" => "left",  "label" => "←", "color" => "#FF9B91"},
+                      %{"key" => "i", "preset" => "right", "label" => "→", "color" => "#FF9B91"}
                     ]
                   }
                 },
@@ -179,16 +155,29 @@ defmodule Socho.Studies.Templates.Iat do
         combined_practice_reps = max(1, trunc(Float.ceil(20 / n_combined)))
         combined_test_reps = max(1, trunc(Float.ceil(40 / n_combined)))
 
+        att_vars_flipped =
+          make_stim_vars.(att2_images, "left") ++
+            make_stim_vars.(att1_images, "right")
+
+        att_blocks = fn avars, left_label, right_label ->
+          [
+            block_intro.(
+              "<h2>Attribute Practice</h2><p>Categorize each image as <strong>#{left_label}</strong> (press <strong>E</strong> or touch left) or <strong>#{right_label}</strong> (press <strong>I</strong> or touch right).</p>"
+            ),
+            iat_block.(avars, [left_label], [right_label], 2, "practice")
+          ]
+        end
+
+        # Shared block sequences per category-order arm, excluding the attribute practice block.
         # Version A: compatible-first (cat1 left in combined blocks)
-        version_a_children = [
+        version_a_start = [
           block_intro.(
             "<h2>Category Practice</h2><p>Categorize each image as <strong>#{cat1_label}</strong> (press <strong>E</strong> or touch left) or <strong>#{cat2_label}</strong> (press <strong>I</strong> or touch right).</p>"
           ),
-          iat_block.(cat_vars, [cat1_label], [cat2_label], 2, "practice"),
-          block_intro.(
-            "<h2>Attribute Practice</h2><p>Categorize each image as <strong>#{att1_label}</strong> (press <strong>E</strong> or touch left) or <strong>#{att2_label}</strong> (press <strong>I</strong> or touch right).</p>"
-          ),
-          iat_block.(att_vars, [att1_label], [att2_label], 2, "practice"),
+          iat_block.(cat_vars, [cat1_label], [cat2_label], 2, "practice")
+        ]
+
+        version_a_end = [
           block_intro.(
             "<h2>Combined Practice</h2><p>Press <strong>E</strong> or touch left for <strong>#{cat1_label}</strong> or <strong>#{att1_label}</strong>.</p><p>Press <strong>I</strong> or touch right for <strong>#{cat2_label}</strong> or <strong>#{att2_label}</strong>.</p>"
           ),
@@ -212,15 +201,14 @@ defmodule Socho.Studies.Templates.Iat do
         ]
 
         # Version B: incompatible-first (cat2 left in combined blocks)
-        version_b_children = [
+        version_b_start = [
           block_intro.(
             "<h2>Category Reversed Practice</h2><p>Categorize each image as <strong>#{cat2_label}</strong> (press <strong>E</strong> or touch left) or <strong>#{cat1_label}</strong> (press <strong>I</strong> or touch right).</p>"
           ),
-          iat_block.(cat_rev_vars, [cat2_label], [cat1_label], 2, "practice"),
-          block_intro.(
-            "<h2>Attribute Practice</h2><p>Categorize each image as <strong>#{att1_label}</strong> (press <strong>E</strong> or touch left) or <strong>#{att2_label}</strong> (press <strong>I</strong> or touch right).</p>"
-          ),
-          iat_block.(att_vars, [att1_label], [att2_label], 2, "practice"),
+          iat_block.(cat_rev_vars, [cat2_label], [cat1_label], 2, "practice")
+        ]
+
+        version_b_end = [
           block_intro.(
             "<h2>Combined Reversed Practice</h2><p>Press <strong>E</strong> or touch left for <strong>#{cat2_label}</strong> or <strong>#{att1_label}</strong>.</p><p>Press <strong>I</strong> or touch right for <strong>#{cat1_label}</strong> or <strong>#{att2_label}</strong>.</p>"
           ),
@@ -242,6 +230,12 @@ defmodule Socho.Studies.Templates.Iat do
           ),
           iat_block.(combined1_vars, [cat1_label, att1_label], [cat2_label, att2_label], combined_test_reps, "combined1_test")
         ]
+
+        # 4 versions: category-order (A/B) × attribute-side (att1-left / att2-left)
+        version_aa = version_a_start ++ att_blocks.(att_vars, att1_label, att2_label) ++ version_a_end
+        version_ab = version_a_start ++ att_blocks.(att_vars_flipped, att2_label, att1_label) ++ version_a_end
+        version_ba = version_b_start ++ att_blocks.(att_vars, att1_label, att2_label) ++ version_b_end
+        version_bb = version_b_start ++ att_blocks.(att_vars_flipped, att2_label, att1_label) ++ version_b_end
 
         all_images =
           (cat1_images ++ cat2_images ++ att1_images ++ att2_images)
@@ -270,27 +264,52 @@ defmodule Socho.Studies.Templates.Iat do
               "button_label_previous" => "Previous",
               "button_label_next" => "Next"
             },
-            extensions: %{},
+            extensions: %{
+              "touchscreen-buttons" => %{
+                "enabled" => true,
+                "buttons" => [
+                  %{"key" => "ArrowRight", "preset" => "fill_bottom", "label" => "", "color" => "#FF9B91"}
+                ]
+              }
+            },
             children: []
           },
           %{
             node_type: "counterbalanced_group",
             plugin: nil,
-            config: %{"split" => length(version_a_children)},
+            config: %{
+              "group_sizes" => [
+                length(version_aa),
+                length(version_ab),
+                length(version_ba),
+                length(version_bb)
+              ]
+            },
             extensions: %{},
-            children: version_a_children ++ version_b_children
+            children: version_aa ++ version_ab ++ version_ba ++ version_bb
           },
           %{
             node_type: "trial",
             plugin: "html-button-response",
             config: %{
               "stimulus_function" => """
-                var c1 = jsPsych.data.get().filter({iat_type: 'combined1_test'}).filterCustom(function(x){ return x.rt < 10000; });
-                var c2 = jsPsych.data.get().filter({iat_type: 'combined2_test'}).filterCustom(function(x){ return x.rt < 10000; });
-                var mean_c1 = c1.filter({correct: true}).select('rt').mean();
-                var mean_c2 = c2.filter({correct: true}).select('rt').mean();
-                var sd = c1.join(c2).filter({correct: true}).select('rt').sd();
-                var d = (mean_c2 - mean_c1) / sd;
+                var c1_practice   = jsPsych.data.get().filterCustom(function(x){ return x.iat_type === 'combined1_practice' && x.rt >= 400 && x.rt < 10000; });
+                var c1_test       = jsPsych.data.get().filterCustom(function(x){ return x.iat_type === 'combined1_test'     && x.rt >= 400 && x.rt < 10000; });
+                var c2_practice   = jsPsych.data.get().filterCustom(function(x){ return x.iat_type === 'combined2_practice' && x.rt >= 400 && x.rt < 10000; });
+                var c2_test       = jsPsych.data.get().filterCustom(function(x){ return x.iat_type === 'combined2_test'     && x.rt >= 400 && x.rt < 10000; });
+                var c1_pool       = jsPsych.data.get().filterCustom(function(x){ return (x.iat_type === 'combined1_practice' || x.iat_type === 'combined1_test')     && x.rt >= 400 && x.rt < 10000; });
+                var c2_pool       = jsPsych.data.get().filterCustom(function(x){ return (x.iat_type === 'combined2_practice' || x.iat_type === 'combined2_test')     && x.rt >= 400 && x.rt < 10000; });
+                var practice_pool = jsPsych.data.get().filterCustom(function(x){ return (x.iat_type === 'combined1_practice' || x.iat_type === 'combined2_practice') && x.rt >= 400 && x.rt < 10000; });
+                var test_pool     = jsPsych.data.get().filterCustom(function(x){ return (x.iat_type === 'combined1_test'     || x.iat_type === 'combined2_test')     && x.rt >= 400 && x.rt < 10000; });
+
+                var mean_c1 = c1_pool.select('rt').mean();
+                var mean_c2 = c2_pool.select('rt').mean();
+                var sd1 = practice_pool.select('rt').sd();
+                var sd2 = test_pool.select('rt').sd();
+                var d1 = (c2_practice.select('rt').mean() - c1_practice.select('rt').mean()) / sd1;
+                var d2 = (c2_test.select('rt').mean()     - c1_test.select('rt').mean())     / sd2;
+                var d = (d1 + d2) / 2;
+
                 return "<h2>You're done \u2014 thank you!</h2>" +
                   "<p>When <strong>#{cat1_label}</strong> and <strong>#{att1_label}</strong> were paired, " +
                   "your average response time was <strong>" + Math.floor(mean_c1) + " ms</strong>.</p>" +
@@ -301,6 +320,28 @@ defmodule Socho.Studies.Templates.Iat do
                   "A positive score suggests a stronger association between #{cat1_label} and #{att1_label}. " +
                   "A negative score suggests a stronger association between #{cat2_label} and #{att1_label}. " +
                   "Scores above 0.15 are slight, above 0.35 moderate, above 0.65 strong.</p>";
+              """,
+              "on_finish_function" => """
+                var c1_practice   = jsPsych.data.get().filterCustom(function(x){ return x.iat_type === 'combined1_practice' && x.rt >= 400 && x.rt < 10000; });
+                var c1_test       = jsPsych.data.get().filterCustom(function(x){ return x.iat_type === 'combined1_test'     && x.rt >= 400 && x.rt < 10000; });
+                var c2_practice   = jsPsych.data.get().filterCustom(function(x){ return x.iat_type === 'combined2_practice' && x.rt >= 400 && x.rt < 10000; });
+                var c2_test       = jsPsych.data.get().filterCustom(function(x){ return x.iat_type === 'combined2_test'     && x.rt >= 400 && x.rt < 10000; });
+                var c1_pool       = jsPsych.data.get().filterCustom(function(x){ return (x.iat_type === 'combined1_practice' || x.iat_type === 'combined1_test')     && x.rt >= 400 && x.rt < 10000; });
+                var c2_pool       = jsPsych.data.get().filterCustom(function(x){ return (x.iat_type === 'combined2_practice' || x.iat_type === 'combined2_test')     && x.rt >= 400 && x.rt < 10000; });
+                var practice_pool = jsPsych.data.get().filterCustom(function(x){ return (x.iat_type === 'combined1_practice' || x.iat_type === 'combined2_practice') && x.rt >= 400 && x.rt < 10000; });
+                var test_pool     = jsPsych.data.get().filterCustom(function(x){ return (x.iat_type === 'combined1_test'     || x.iat_type === 'combined2_test')     && x.rt >= 400 && x.rt < 10000; });
+
+                var mean_c1 = c1_pool.select('rt').mean();
+                var mean_c2 = c2_pool.select('rt').mean();
+                var sd1 = practice_pool.select('rt').sd();
+                var sd2 = test_pool.select('rt').sd();
+                var d1 = (c2_practice.select('rt').mean() - c1_practice.select('rt').mean()) / sd1;
+                var d2 = (c2_test.select('rt').mean()     - c1_test.select('rt').mean())     / sd2;
+                var d = (d1 + d2) / 2;
+                data.iat_type = 'iat_summary';
+                data.d_score = d;
+                data.mean_c1 = mean_c1;
+                data.mean_c2 = mean_c2;
               """,
               "choices" => ["Finish"],
               "button_layout" => "grid",

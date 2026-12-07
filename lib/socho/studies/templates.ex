@@ -5,7 +5,10 @@ defmodule Socho.Studies.Templates do
     ConsentGate,
     ConsentAndInstructions,
     SimpleSurvey,
+    LikertSurvey,
+    MultiChoiceGroup,
     ImageSwipeTask,
+    PairwiseImageCompare,
     Iat
   }
 
@@ -14,7 +17,10 @@ defmodule Socho.Studies.Templates do
       ConsentGate.definition(),
       ConsentAndInstructions.definition(),
       SimpleSurvey.definition(),
+      LikertSurvey.definition(),
+      MultiChoiceGroup.definition(),
       ImageSwipeTask.definition(),
+      PairwiseImageCompare.definition(),
       Iat.definition()
     ]
   end

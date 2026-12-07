@@ -5,7 +5,9 @@ defmodule SochoWeb.StudyLive.Builder do
   alias Socho.Studies
   alias Socho.Studies.Registry
   alias Socho.Studies.Templates
-  alias SochoWeb.StudyLive.SurveyBuilderComponent
+  alias SochoWeb.StudyLive.TrialTree
+  alias SochoWeb.StudyLive.SkipUnlessComponent
+  import SochoWeb.StudyLive.BuilderComponents
 
   # ── Mount ──────────────────────────────────────────────────────────────────
 
@@ -14,24 +16,37 @@ defmodule SochoWeb.StudyLive.Builder do
     registry = Registry.all()
     plugin_names = registry |> Map.keys() |> Enum.sort()
 
-    {:ok,
-     assign(socket,
-       registry: registry,
-       plugin_names: plugin_names,
-       plugin_search: "",
-       filtered_plugins: plugin_names,
-       study_id: nil,
-       study_title: "",
-       study_client_id: nil,
-       clients: Clients.list_clients(),
-       trials: [],
-       selected_trial_id: nil,
-       show_preview: false,
-       preview_key: 0,
-       sidebar_tab: :blocks,
-       templates: Templates.all(),
-       template_group_key: 0
-     )}
+    socket =
+      socket
+      |> assign(
+        registry: registry,
+        plugin_names: plugin_names,
+        plugin_search: "",
+        filtered_plugins: plugin_names,
+        study_id: nil,
+        study_title: "",
+        study_client_id: nil,
+        clients: Clients.list_clients(),
+        trials: [],
+        selected_trial_id: nil,
+        show_preview: false,
+        preview_key: 0,
+        sidebar_tab: :blocks,
+        templates: Templates.all(),
+        template_group_key: 0,
+        upload_modal_open: false,
+        upload_modal_var_key: nil,
+        upload_modal_tab: :upload,
+        media_library_search: "",
+        media_library_files: []
+      )
+      |> allow_upload(:template_file,
+        accept: ~w(.jpg .jpeg .png .gif .webp .svg .mp4 .wav .mp3),
+        max_entries: 1,
+        max_file_size: 2_000_000
+      )
+
+    {:ok, socket}
   end
 
   @impl true
@@ -87,11 +102,16 @@ defmodule SochoWeb.StudyLive.Builder do
       children: []
     }
 
-    {:noreply,
-     assign(socket,
-       trials: socket.assigns.trials ++ [node],
-       selected_trial_id: node.id
-     )}
+    selected = find_node(socket.assigns.trials, socket.assigns.selected_trial_id)
+
+    trials =
+      if selected && selected.node_type == "timeline" do
+        add_child_to_node(socket.assigns.trials, selected.id, node)
+      else
+        socket.assigns.trials ++ [node]
+      end
+
+    {:noreply, assign(socket, trials: trials, selected_trial_id: node.id)}
   end
 
   def handle_event("add_plugin_trial", %{"plugin" => name}, socket) do
@@ -142,6 +162,16 @@ defmodule SochoWeb.StudyLive.Builder do
   end
 
   @impl true
+  def handle_info({:skip_unless_update, new_skip_unless}, socket) do
+    with id when not is_nil(id) <- socket.assigns.selected_trial_id,
+         node when not is_nil(node) <- find_node(socket.assigns.trials, id) do
+      new_config = Map.put(node.config, "skip_unless", new_skip_unless)
+      {:noreply, assign(socket, trials: update_node_config(socket.assigns.trials, id, new_config))}
+    else
+      _ -> {:noreply, socket}
+    end
+  end
+
   def handle_info({:survey_builder_update, survey_json}, socket) do
     with id when not is_nil(id) <- socket.assigns.selected_trial_id,
          node when not is_nil(node) <- find_node(socket.assigns.trials, id) do
@@ -157,13 +187,28 @@ defmodule SochoWeb.StudyLive.Builder do
          node when not is_nil(node) <- find_node(socket.assigns.trials, id) do
       config =
         if node.node_type == "timeline" do
-          coerce_timeline_config(params)
+          base = coerce_timeline_config(params)
+          Map.put(base, "skip_unless", node.config["skip_unless"])
         else
           schema = socket.assigns.registry[node.plugin]
-          coerce_config(params, schema["parameters"] || %{})
+          new_config = coerce_config(params, schema["parameters"] || %{})
+          # data_tag and survey_json are managed via their own event handlers; preserve server-side values
+          new_config
+          |> Map.put("data_tag", node.config["data_tag"] || "")
+          |> Map.put("survey_json", node.config["survey_json"])
         end
 
       {:noreply, assign(socket, trials: update_node_config(socket.assigns.trials, id, config))}
+    else
+      _ -> {:noreply, socket}
+    end
+  end
+
+  def handle_event("data_tag_changed", %{"value" => tag}, socket) do
+    with id when not is_nil(id) <- socket.assigns.selected_trial_id,
+         node when not is_nil(node) <- find_node(socket.assigns.trials, id) do
+      new_config = Map.put(node.config, "data_tag", tag)
+      {:noreply, assign(socket, trials: update_node_config(socket.assigns.trials, id, new_config))}
     else
       _ -> {:noreply, socket}
     end
@@ -272,6 +317,39 @@ defmodule SochoWeb.StudyLive.Builder do
     {:noreply, assign(socket, trials: trials, selected_trial_id: selected)}
   end
 
+  def handle_event("duplicate_trial", %{"id" => id_str}, socket) do
+    id = String.to_integer(id_str)
+    {:noreply, assign(socket, trials: duplicate_node(socket.assigns.trials, id))}
+  end
+
+  def handle_event("reorder_node", %{"id" => id_str, "from" => from_id, "to" => to_id, "new_index" => new_idx_str}, socket) do
+    id = String.to_integer(id_str)
+    new_idx = String.to_integer(new_idx_str)
+
+    trials =
+      if from_id == to_id do
+        reorder_node_in_tree(socket.assigns.trials, id, new_idx)
+      else
+        move_node_to_parent(socket.assigns.trials, id, parse_container_id(to_id), new_idx)
+      end
+
+    {:noreply, assign(socket, trials: trials)}
+  end
+
+  defp parse_container_id("trial-root-list"), do: nil
+  defp parse_container_id("tl-children-" <> id), do: String.to_integer(id)
+  defp parse_container_id("tpl-children-" <> id), do: String.to_integer(id)
+
+  def handle_event("rename_node", %{"node_id" => id_str, "label" => label}, socket) do
+    id = String.to_integer(id_str)
+    with node when not is_nil(node) <- find_node(socket.assigns.trials, id) do
+      new_config = Map.put(node.config, "label", label)
+      {:noreply, assign(socket, trials: update_node_config(socket.assigns.trials, id, new_config))}
+    else
+      _ -> {:noreply, socket}
+    end
+  end
+
   def handle_event("save_study", _params, socket) do
     %{study_id: study_id, study_client_id: client_id, trials: trials} = socket.assigns
     title = if socket.assigns.study_title == "", do: "Untitled Study", else: socket.assigns.study_title
@@ -321,11 +399,12 @@ defmodule SochoWeb.StudyLive.Builder do
      )}
   end
 
-  def handle_event("template_vars_changed", %{"vars" => vars}, socket) do
+  def handle_event("template_vars_changed", %{"vars" => raw_vars}, socket) do
     with id when not is_nil(id) <- socket.assigns.selected_trial_id,
          %{node_type: "template_group"} = node <- find_node(socket.assigns.trials, id) do
       tpl = Templates.get(node.config["template_id"])
-      children = tpl.build.(vars) |> stamp_ids()
+      vars = coerce_template_vars(raw_vars, tpl.variables)
+      children = tpl.build.(Socho.Uploads.resolve_vars(vars)) |> stamp_ids()
       new_config = %{"template_id" => node.config["template_id"], "template_name" => node.config["template_name"], "vars" => vars}
 
       trials =
@@ -333,6 +412,176 @@ defmodule SochoWeb.StudyLive.Builder do
         |> update_node_config(id, new_config)
         |> update_node_children(id, children)
 
+      {:noreply, assign(socket, trials: trials)}
+    else
+      _ -> {:noreply, socket}
+    end
+  end
+
+  def handle_event("template_var_list_add", %{"key" => key}, socket) do
+    with id when not is_nil(id) <- socket.assigns.selected_trial_id,
+         %{node_type: "template_group"} = node <- find_node(socket.assigns.trials, id) do
+      tpl = Templates.get(node.config["template_id"])
+      vars = node.config["vars"] || %{}
+      new_vars = Map.update(vars, key, [""], &(&1 ++ [""]))
+      children = tpl.build.(Socho.Uploads.resolve_vars(new_vars)) |> stamp_ids()
+      new_config = %{"template_id" => node.config["template_id"], "template_name" => node.config["template_name"], "vars" => new_vars}
+      trials = socket.assigns.trials |> update_node_config(id, new_config) |> update_node_children(id, children)
+      {:noreply, assign(socket, trials: trials)}
+    else
+      _ -> {:noreply, socket}
+    end
+  end
+
+  def handle_event("template_var_list_remove", %{"key" => key, "index" => idx_str}, socket) do
+    with id when not is_nil(id) <- socket.assigns.selected_trial_id,
+         %{node_type: "template_group"} = node <- find_node(socket.assigns.trials, id) do
+      tpl = Templates.get(node.config["template_id"])
+      vars = node.config["vars"] || %{}
+      new_list = Map.get(vars, key, []) |> ensure_list() |> List.delete_at(String.to_integer(idx_str))
+      new_vars = Map.put(vars, key, new_list)
+      children = tpl.build.(Socho.Uploads.resolve_vars(new_vars)) |> stamp_ids()
+      new_config = %{"template_id" => node.config["template_id"], "template_name" => node.config["template_name"], "vars" => new_vars}
+      trials = socket.assigns.trials |> update_node_config(id, new_config) |> update_node_children(id, children)
+      {:noreply, assign(socket, trials: trials)}
+    else
+      _ -> {:noreply, socket}
+    end
+  end
+
+  def handle_event("open_upload_modal", %{"key" => key}, socket) do
+    {:noreply,
+     assign(socket,
+       upload_modal_open: true,
+       upload_modal_var_key: key,
+       upload_modal_tab: :upload,
+       media_library_search: "",
+       media_library_files: Socho.Media.list_files()
+     )}
+  end
+
+  def handle_event("close_upload_modal", _params, socket) do
+    {:noreply,
+     assign(socket, upload_modal_open: false, upload_modal_var_key: nil, upload_modal_tab: :upload)}
+  end
+
+  def handle_event("switch_upload_tab", %{"tab" => tab}, socket) do
+    {:noreply, assign(socket, upload_modal_tab: String.to_existing_atom(tab))}
+  end
+
+  def handle_event("media_library_search", %{"value" => term}, socket) do
+    {:noreply,
+     assign(socket,
+       media_library_search: term,
+       media_library_files: Socho.Media.list_files(term)
+     )}
+  end
+
+  def handle_event("select_library_file", %{"ref" => ref}, socket) do
+    key = socket.assigns.upload_modal_var_key
+
+    with id when not is_nil(id) <- socket.assigns.selected_trial_id,
+         %{node_type: "template_group"} = node <- find_node(socket.assigns.trials, id) do
+      tpl = Templates.get(node.config["template_id"])
+      vars = node.config["vars"] || %{}
+      new_vars = Map.update(vars, key, [ref], &(&1 ++ [ref]))
+      children = tpl.build.(Socho.Uploads.resolve_vars(new_vars)) |> stamp_ids()
+      new_config = %{
+        "template_id" => node.config["template_id"],
+        "template_name" => node.config["template_name"],
+        "vars" => new_vars
+      }
+      trials =
+        socket.assigns.trials
+        |> update_node_config(id, new_config)
+        |> update_node_children(id, children)
+
+      {:noreply,
+       assign(socket,
+         trials: trials,
+         upload_modal_open: false,
+         upload_modal_var_key: nil,
+         upload_modal_tab: :upload
+       )}
+    else
+      _ -> {:noreply, assign(socket, upload_modal_open: false, upload_modal_var_key: nil)}
+    end
+  end
+
+  def handle_event("validate_template_file", _params, socket) do
+    {:noreply, socket}
+  end
+
+  def handle_event("cancel_file_upload", %{"ref" => ref}, socket) do
+    {:noreply, cancel_upload(socket, :template_file, ref)}
+  end
+
+  def handle_event("use_uploaded_file", _params, socket) do
+    key = socket.assigns.upload_modal_var_key
+
+    uploaded_files =
+      consume_uploaded_entries(socket, :template_file, fn %{path: tmp_path}, entry ->
+        Socho.Uploads.upload(tmp_path, entry.client_name, entry.client_type)
+      end)
+
+    case uploaded_files do
+      [url] ->
+        with id when not is_nil(id) <- socket.assigns.selected_trial_id,
+             %{node_type: "template_group"} = node <- find_node(socket.assigns.trials, id) do
+          tpl = Templates.get(node.config["template_id"])
+          vars = node.config["vars"] || %{}
+          new_vars = Map.update(vars, key, [url], &(&1 ++ [url]))
+          children = tpl.build.(Socho.Uploads.resolve_vars(new_vars)) |> stamp_ids()
+          new_config = %{
+            "template_id" => node.config["template_id"],
+            "template_name" => node.config["template_name"],
+            "vars" => new_vars
+          }
+          trials =
+            socket.assigns.trials
+            |> update_node_config(id, new_config)
+            |> update_node_children(id, children)
+
+          {:noreply,
+           assign(socket,
+             trials: trials,
+             upload_modal_open: false,
+             upload_modal_var_key: nil
+           )}
+        else
+          _ -> {:noreply, assign(socket, upload_modal_open: false, upload_modal_var_key: nil)}
+        end
+
+      _ ->
+        {:noreply, socket}
+    end
+  end
+
+  def handle_event("template_var_pair_add", %{"key" => key}, socket) do
+    with id when not is_nil(id) <- socket.assigns.selected_trial_id,
+         %{node_type: "template_group"} = node <- find_node(socket.assigns.trials, id) do
+      tpl = Templates.get(node.config["template_id"])
+      vars = node.config["vars"] || %{}
+      new_vars = Map.update(vars, key, [["", ""]], &(&1 ++ [["", ""]]))
+      children = tpl.build.(Socho.Uploads.resolve_vars(new_vars)) |> stamp_ids()
+      new_config = %{"template_id" => node.config["template_id"], "template_name" => node.config["template_name"], "vars" => new_vars}
+      trials = socket.assigns.trials |> update_node_config(id, new_config) |> update_node_children(id, children)
+      {:noreply, assign(socket, trials: trials)}
+    else
+      _ -> {:noreply, socket}
+    end
+  end
+
+  def handle_event("template_var_pair_remove", %{"key" => key, "index" => idx_str}, socket) do
+    with id when not is_nil(id) <- socket.assigns.selected_trial_id,
+         %{node_type: "template_group"} = node <- find_node(socket.assigns.trials, id) do
+      tpl = Templates.get(node.config["template_id"])
+      vars = node.config["vars"] || %{}
+      new_list = Map.get(vars, key, []) |> ensure_list() |> List.delete_at(String.to_integer(idx_str))
+      new_vars = Map.put(vars, key, new_list)
+      children = tpl.build.(Socho.Uploads.resolve_vars(new_vars)) |> stamp_ids()
+      new_config = %{"template_id" => node.config["template_id"], "template_name" => node.config["template_name"], "vars" => new_vars}
+      trials = socket.assigns.trials |> update_node_config(id, new_config) |> update_node_children(id, children)
       {:noreply, assign(socket, trials: trials)}
     else
       _ -> {:noreply, socket}
@@ -349,111 +598,20 @@ defmodule SochoWeb.StudyLive.Builder do
 
   # ── Tree Helpers ────────────────────────────────────────────────────────────
 
-  defp stamp_ids(nodes) do
-    Enum.map(nodes, fn node ->
-      node
-      |> Map.put(:id, System.unique_integer([:positive]))
-      |> Map.update(:children, [], &stamp_ids/1)
-    end)
-  end
-
-  defp db_trial_to_node(trial) do
-    %{
-      id: System.unique_integer([:positive]),
-      node_type: trial.node_type,
-      plugin: trial.plugin,
-      config: trial.config,
-      extensions: trial.extensions || %{},
-      children: Enum.map(trial.children, &db_trial_to_node/1)
-    }
-  end
-
-  defp node_to_map(node) do
-    %{
-      node_type: node.node_type,
-      plugin: node.plugin,
-      config: node.config,
-      extensions: node.extensions || %{},
-      children: Enum.map(node.children || [], &node_to_map/1)
-    }
-  end
-
-  defp find_node(_nodes, nil), do: nil
-
-  defp find_node(nodes, id) do
-    Enum.find_value(nodes, fn node ->
-      if node.id == id, do: node, else: find_node(node.children, id)
-    end)
-  end
-
-  defp update_node_config(nodes, id, new_config) do
-    Enum.map(nodes, fn node ->
-      if node.id == id do
-        %{node | config: new_config}
-      else
-        %{node | children: update_node_config(node.children, id, new_config)}
-      end
-    end)
-  end
-
-  defp update_node_children(nodes, id, new_children) do
-    Enum.map(nodes, fn node ->
-      if node.id == id do
-        %{node | children: new_children}
-      else
-        %{node | children: update_node_children(node.children, id, new_children)}
-      end
-    end)
-  end
-
-  defp update_node_extensions(nodes, id, new_extensions) do
-    Enum.map(nodes, fn node ->
-      if node.id == id do
-        %{node | extensions: new_extensions}
-      else
-        %{node | children: update_node_extensions(node.children, id, new_extensions)}
-      end
-    end)
-  end
-
-  defp remove_node_from_tree(nodes, id) do
-    nodes
-    |> Enum.reject(&(&1.id == id))
-    |> Enum.map(fn node -> %{node | children: remove_node_from_tree(node.children, id)} end)
-  end
-
-  defp add_child_to_node(nodes, parent_id, new_node) do
-    Enum.map(nodes, fn node ->
-      if node.id == parent_id do
-        %{node | children: node.children ++ [new_node]}
-      else
-        %{node | children: add_child_to_node(node.children, parent_id, new_node)}
-      end
-    end)
-  end
-
-  defp move_node_in_tree(nodes, id, direction) do
-    idx = Enum.find_index(nodes, &(&1.id == id))
-
-    if idx != nil do
-      do_move(nodes, idx, direction)
-    else
-      Enum.map(nodes, fn node ->
-        %{node | children: move_node_in_tree(node.children, id, direction)}
-      end)
-    end
-  end
-
-  defp do_move(nodes, 0, :up), do: nodes
-  defp do_move(nodes, idx, :down) when idx == length(nodes) - 1, do: nodes
-  defp do_move(nodes, idx, :up), do: swap(nodes, idx - 1, idx)
-  defp do_move(nodes, idx, :down), do: swap(nodes, idx, idx + 1)
-
-  defp swap(list, i, j) do
-    a = Enum.at(list, i)
-    b = Enum.at(list, j)
-    list |> List.replace_at(i, b) |> List.replace_at(j, a)
-  end
+  defp stamp_ids(nodes), do: TrialTree.stamp_ids(nodes)
+  defp db_trial_to_node(trial), do: TrialTree.db_trial_to_node(trial)
+  defp node_to_map(node), do: TrialTree.node_to_map(node)
+  defp find_node(nodes, id), do: TrialTree.find_node(nodes, id)
+  defp collect_data_tags(nodes), do: SochoWeb.StudyLive.DataTags.collect(nodes)
+  defp update_node_config(nodes, id, cfg), do: TrialTree.update_node_config(nodes, id, cfg)
+  defp update_node_children(nodes, id, ch), do: TrialTree.update_node_children(nodes, id, ch)
+  defp update_node_extensions(nodes, id, ext), do: TrialTree.update_node_extensions(nodes, id, ext)
+  defp remove_node_from_tree(nodes, id), do: TrialTree.remove_node_from_tree(nodes, id)
+  defp add_child_to_node(nodes, pid, node), do: TrialTree.add_child_to_node(nodes, pid, node)
+  defp move_node_in_tree(nodes, id, dir), do: TrialTree.move_node_in_tree(nodes, id, dir)
+  defp duplicate_node(nodes, id), do: TrialTree.duplicate_node(nodes, id)
+  defp reorder_node_in_tree(nodes, id, idx), do: TrialTree.reorder_node_in_tree(nodes, id, idx)
+  defp move_node_to_parent(nodes, id, parent_id, idx), do: TrialTree.move_node_to_parent(nodes, id, parent_id, idx)
 
   # ── Config Helpers ──────────────────────────────────────────────────────────
 
@@ -538,6 +696,13 @@ defmodule SochoWeb.StudyLive.Builder do
               ensure_list(val)
             end
 
+          "HTML_STRING" ->
+            if spec["array"] do
+              if is_list(val), do: val, else: [val]
+            else
+              val
+            end
+
           _ ->
             if spec && spec["array"] && is_binary(val) do
               val |> String.split(",") |> Enum.map(&String.trim/1) |> Enum.reject(&(&1 == ""))
@@ -550,19 +715,47 @@ defmodule SochoWeb.StudyLive.Builder do
     end)
   end
 
-  defp ensure_list(nil), do: []
-  defp ensure_list(list) when is_list(list), do: list
-  defp ensure_list(_), do: []
+  defp coerce_template_vars(raw_vars, var_defs) do
+    Map.new(raw_vars, fn {key, val} ->
+      var_def = Enum.find(var_defs, fn v -> v.key == key end)
+      coerced =
+        cond do
+          var_def && var_def.type == :list && is_map(val) ->
+            val
+            |> Enum.filter(fn {k, _} -> match?({_, ""}, Integer.parse(k)) end)
+            |> Enum.sort_by(fn {k, _} -> String.to_integer(k) end)
+            |> Enum.map(fn {_, v} -> v end)
 
-  defp input_kind(%{"type" => "BOOL"}), do: :bool
-  defp input_kind(%{"type" => "INT"}), do: :number
-  defp input_kind(%{"type" => "FLOAT"}), do: :number
-  defp input_kind(%{"type" => "HTML_STRING"}), do: :html
-  defp input_kind(%{"type" => "COMPLEX", "array" => true}), do: :complex_array
-  defp input_kind(%{"type" => "OBJECT"}), do: :json
-  defp input_kind(%{"type" => "FUNCTION"}), do: :skip
-  defp input_kind(%{"type" => "TIMELINE"}), do: :skip
-  defp input_kind(_), do: :text
+          var_def && var_def.type == :boolean ->
+            val == "true" || val == true
+
+          var_def && var_def.type == :pair_list && is_map(val) ->
+            val
+            |> Enum.filter(fn {k, _} -> match?({_, ""}, Integer.parse(k)) end)
+            |> Enum.sort_by(fn {k, _} -> String.to_integer(k) end)
+            |> Enum.map(fn {_, pair_map} ->
+              [Map.get(pair_map, "0", ""), Map.get(pair_map, "1", "")]
+            end)
+
+          true ->
+            val
+        end
+      {key, coerced}
+    end)
+  end
+
+  defp group_template_vars(variables) do
+    variables
+    |> Enum.chunk_by(& &1[:group])
+    |> Enum.map(fn group_vars ->
+      group = hd(group_vars)[:group]
+      sections =
+        group_vars
+        |> Enum.chunk_by(& &1[:section])
+        |> Enum.map(fn section_vars -> {hd(section_vars)[:section], section_vars} end)
+      {group, sections}
+    end)
+  end
 
   defp sorted_params(parameters) do
     Enum.sort_by(parameters, fn {_, spec} ->
@@ -617,7 +810,8 @@ defmodule SochoWeb.StudyLive.Builder do
       assign(assigns,
         selected_trial: selected_trial,
         selected_template: selected_template,
-        tsb_presets: @tsb_presets
+        tsb_presets: @tsb_presets,
+        data_tags: collect_data_tags(assigns.trials)
       )
 
     ~H"""
@@ -754,7 +948,7 @@ defmodule SochoWeb.StudyLive.Builder do
             Trials <span class="badge badge-neutral ml-1">{length(@trials)}</span>
           </p>
 
-          <div class="space-y-2">
+          <div id="trial-root-list" phx-hook="Sortable" class="space-y-2">
             <p :if={@trials == []} class="text-sm opacity-50">
               Pick a plugin above to add a block.
             </p>
@@ -766,7 +960,8 @@ defmodule SochoWeb.StudyLive.Builder do
         </div>
 
         <%!-- Column 2: Config panel --%>
-        <div class="flex flex-col gap-2 border-l border-base-300 pl-4">
+        <div class="flex flex-col gap-2 border-l border-base-300 pl-4 sticky top-16 max-h-[calc(100vh-4rem)] overflow-y-auto min-w-0">
+          <div class="w-full max-w-sm flex flex-col gap-2">
           <%= if @selected_trial && @selected_trial.node_type == "template_group" do %>
             <p class="text-xs font-semibold uppercase tracking-wider opacity-50 shrink-0">Configure</p>
             <p class="text-sm font-medium text-accent shrink-0 -mt-1">{@selected_template && @selected_template.name}</p>
@@ -775,31 +970,44 @@ defmodule SochoWeb.StudyLive.Builder do
               <form
                 phx-change="template_vars_changed"
                 id={"template-vars-form-#{@template_group_key}"}
-                class="space-y-5"
+                class="space-y-4"
               >
-                <%= for var <- (@selected_template && @selected_template.variables) || [] do %>
-                  <% current_vars = @selected_trial.config["vars"] || %{} %>
-                  <div class="form-control">
-                    <p class="text-sm font-medium leading-tight">{var.label}</p>
-                    <p class="text-xs opacity-40 mt-0.5 mb-1">
-                      {if var.type == :int, do: "INT", else: "TEXT"}
-                    </p>
-                    <textarea
-                      :if={var.type == :text}
-                      id={"tvar-#{@template_group_key}-#{var.key}"}
-                      class="textarea textarea-bordered textarea-sm text-xs font-mono leading-snug w-full"
-                      name={"vars[#{var.key}]"}
-                      rows="4"
-                    >{Map.get(current_vars, var.key, var.default)}</textarea>
-                    <input
-                      :if={var.type == :int}
-                      id={"tvar-#{@template_group_key}-#{var.key}"}
-                      type="number"
-                      class="input input-bordered input-sm w-full"
-                      name={"vars[#{var.key}]"}
-                      value={Map.get(current_vars, var.key, var.default)}
-                      step="1"
-                    />
+                <% current_vars = @selected_trial.config["vars"] || %{} %>
+                <% all_vars = (@selected_template && @selected_template.variables) || [] %>
+                <%= for {group, sections} <- group_template_vars(all_vars) do %>
+                  <div class={if group, do: "space-y-2", else: "space-y-4"}>
+                    <%= if group do %>
+                      <p class="text-xs font-bold uppercase tracking-wider opacity-70 pt-1">{group}</p>
+                    <% end %>
+                    <div class={if group, do: "space-y-2", else: "space-y-4"}>
+                      <%= for {section, vars} <- sections do %>
+                        <%= if section do %>
+                          <div class="rounded-lg border border-base-300 overflow-hidden">
+                            <div class="bg-base-300 px-3 py-1.5">
+                              <p class="text-xs font-semibold opacity-60">{section}</p>
+                            </div>
+                            <div class="px-3 pt-2 pb-3 space-y-3">
+                              <%= for var <- vars do %>
+                                <.template_var_field
+                                  var={var}
+                                  current_vars={current_vars}
+                                  group_key={@template_group_key}
+                                  compact={true}
+                                />
+                              <% end %>
+                            </div>
+                          </div>
+                        <% else %>
+                          <%= for var <- vars do %>
+                            <.template_var_field
+                              var={var}
+                              current_vars={current_vars}
+                              group_key={@template_group_key}
+                            />
+                          <% end %>
+                        <% end %>
+                      <% end %>
+                    </div>
                   </div>
                 <% end %>
               </form>
@@ -859,21 +1067,13 @@ defmodule SochoWeb.StudyLive.Builder do
 
                 <div class="divider text-xs my-1">Conditional Logic</div>
 
-                <div class="form-control">
-                  <p class="text-sm font-medium leading-tight">Skip unless…</p>
-                  <p class="text-xs opacity-40 mt-0.5 mb-1">conditional_function</p>
-                  <textarea
-                    class="textarea textarea-bordered text-xs font-mono leading-snug w-full"
-                    name="config[conditional_function]"
-                    rows="4"
-                    placeholder={"// Return true to run this block, false to skip it\nconst d = jsPsych.data.get().last(1).values()[0];\nreturn d.response === \"yes\";"}
-                    phx-debounce="300"
-                  >{@selected_trial.config["conditional_function"] || ""}</textarea>
-                  <p class="text-xs opacity-50 mt-1 leading-snug">
-                    JS function body. Return <code class="font-mono">true</code> to run this block, <code class="font-mono">false</code> to skip it entirely.
-                    Use <code class="font-mono">jsPsych.data.get()</code> to access previous responses.
-                  </p>
-                </div>
+                <.live_component
+                  module={SkipUnlessComponent}
+                  id={"skip-unless-#{@selected_trial.id}"}
+                  skip_unless={@selected_trial.config["skip_unless"]}
+                  conditional_function={@selected_trial.config["conditional_function"] || ""}
+                  data_tags={@data_tags}
+                />
 
                 <div class="form-control">
                   <p class="text-sm font-medium leading-tight">Repeat while…</p>
@@ -913,13 +1113,14 @@ defmodule SochoWeb.StudyLive.Builder do
                   >
                     No configurable parameters.
                   </p>
-                  <%= for {param_name, spec} <- params, input_kind(spec) != :skip do %>
+                  <%= for {param_name, spec} <- params, input_kind(spec) != :skip, param_name != "survey_json" do %>
                     <.param_field
                       param={param_name}
                       spec={spec}
                       kind={input_kind(spec)}
                       value={@selected_trial.config[param_name]}
                       trial_id={@selected_trial.id}
+                      data_tags={@data_tags}
                     />
                   <% end %>
 
@@ -931,17 +1132,30 @@ defmodule SochoWeb.StudyLive.Builder do
                     <input
                       type="text"
                       class="input input-bordered input-sm font-mono w-full"
-                      name="config[data_tag]"
+                      name="data_tag"
                       value={@selected_trial.config["data_tag"] || ""}
                       placeholder="e.g. screening-question"
-                      phx-debounce="300"
+                      phx-blur="data_tag_changed"
                     />
                     <p class="text-xs opacity-50 mt-1 leading-snug">
-                      Optional identifier. Filter this trial's response with
-                      <code class="font-mono">jsPsych.data.get().filter(&#123; tag: "your-tag" &#125;)</code>.
+                      Optional identifier used to reference this block's response in <strong>Skip unless</strong> conditions on other blocks.
+                      <%= if @selected_trial.plugin == "survey" do %>
+                        Set a tag here, then select it in a timeline's Skip unless condition to branch on individual survey question answers.
+                      <% end %>
                     </p>
                   </div>
                 </form>
+
+                <%= for {param_name, spec} <- params, param_name == "survey_json", input_kind(spec) != :skip do %>
+                  <.param_field
+                    param={param_name}
+                    spec={spec}
+                    kind={input_kind(spec)}
+                    value={@selected_trial.config[param_name]}
+                    trial_id={@selected_trial.id}
+                    data_tags={@data_tags}
+                  />
+                <% end %>
 
                 <div class="divider text-xs mt-3 mb-2">Extensions</div>
 
@@ -1050,12 +1264,13 @@ defmodule SochoWeb.StudyLive.Builder do
             <% end %>
           <% end %>
           <% end %>
+          </div>
         </div>
 
         <%!-- Column 3: Phone preview --%>
         <div
           :if={@show_preview && @study_id}
-          class="border-l border-base-300 pl-4 flex flex-col gap-3"
+          class="border-l border-base-300 pl-4 flex flex-col gap-3 sticky top-16 max-h-[calc(100vh-4rem)] overflow-y-auto"
         >
           <div class="flex items-center justify-between shrink-0">
             <p class="text-xs font-semibold uppercase tracking-wider opacity-50">Live Preview</p>
@@ -1085,499 +1300,138 @@ defmodule SochoWeb.StudyLive.Builder do
 
       </div>
     </div>
-    </Layouts.app>
-
-    <script :type={Phoenix.LiveView.ColocatedHook} name=".TipTap">
-      import { Editor } from "@tiptap/core"
-      import StarterKit from "@tiptap/starter-kit"
-      import Link from "@tiptap/extension-link"
-      import Image from "@tiptap/extension-image"
-
-      export default {
-        mounted() {
-          const fieldName = this.el.dataset.fieldName
-          const initialValue = this.el.dataset.value || ""
-
-          // Hidden textarea carries the value in form serialization
-          this.textarea = document.createElement("textarea")
-          this.textarea.name = fieldName
-          this.textarea.style.cssText = "display:none"
-          this.textarea.value = initialValue
-          this.el.appendChild(this.textarea)
-
-          // Toolbar
-          this.toolbar = document.createElement("div")
-          this.toolbar.className = "flex gap-1 flex-wrap p-1 border-b border-base-300 bg-base-200 rounded-t"
-          this.el.appendChild(this.toolbar)
-
-          // Editor mount point
-          const editorEl = document.createElement("div")
-          this.el.appendChild(editorEl)
-
-          const toolbarDefs = [
-            { label: "B",       title: "Bold",          style: "font-bold", cmd: () => this.editor.chain().focus().toggleBold().run(),                   active: () => this.editor.isActive("bold") },
-            { label: "I",       title: "Italic",        style: "italic",    cmd: () => this.editor.chain().focus().toggleItalic().run(),                 active: () => this.editor.isActive("italic") },
-            { label: "H1",      title: "Heading 1",     style: "",          cmd: () => this.editor.chain().focus().toggleHeading({ level: 1 }).run(),    active: () => this.editor.isActive("heading", { level: 1 }) },
-            { label: "H2",      title: "Heading 2",     style: "",          cmd: () => this.editor.chain().focus().toggleHeading({ level: 2 }).run(),    active: () => this.editor.isActive("heading", { level: 2 }) },
-            { label: "• List",  title: "Bullet list",   style: "",          cmd: () => this.editor.chain().focus().toggleBulletList().run(),             active: () => this.editor.isActive("bulletList") },
-            { label: "1. List", title: "Ordered list",  style: "",          cmd: () => this.editor.chain().focus().toggleOrderedList().run(),            active: () => this.editor.isActive("orderedList") },
-            { label: "🔗",      title: "Link",          style: "",          cmd: () => this.setLink(),                                                   active: () => this.editor.isActive("link") },
-            { label: "🖼",      title: "Image",         style: "",          cmd: () => this.insertImage(),                                               active: () => false },
-          ]
-
-          toolbarDefs.forEach(({ label, title, style, cmd }) => {
-            const btn = document.createElement("button")
-            btn.type = "button"
-            btn.title = title
-            btn.textContent = label
-            btn.className = `btn btn-xs btn-ghost ${style}`
-            btn.addEventListener("mousedown", e => { e.preventDefault(); cmd() })
-            this.toolbar.appendChild(btn)
-          })
-
-          this.editor = new Editor({
-            element: editorEl,
-            extensions: [
-              StarterKit,
-              Link.configure({ openOnClick: false }),
-              Image,
-            ],
-            content: initialValue,
-            editorProps: { attributes: { class: "outline-none" } },
-            onUpdate: ({ editor }) => {
-              this.textarea.value = editor.getHTML()
-              this.textarea.dispatchEvent(new Event("input", { bubbles: true }))
-            },
-            onTransaction: () => {
-              const btns = this.toolbar.querySelectorAll("button")
-              toolbarDefs.forEach(({ active }, i) => {
-                btns[i]?.classList.toggle("btn-active", active())
-              })
-            },
-          })
-        },
-
-        setLink() {
-          const prev = this.editor.getAttributes("link").href || ""
-          const url = window.prompt("Link URL", prev)
-          if (url === null) return
-          if (url === "") {
-            this.editor.chain().focus().unsetLink().run()
-          } else {
-            this.editor.chain().focus().setLink({ href: url }).run()
-          }
-        },
-
-        insertImage() {
-          const url = window.prompt("Image URL")
-          if (url) this.editor.chain().focus().setImage({ src: url }).run()
-        },
-
-        updated() {
-          const newVal = this.el.dataset.value || ""
-          if (this.editor && newVal !== this.editor.getHTML()) {
-            this.editor.commands.setContent(newVal, false)
-          }
-        },
-
-        destroyed() {
-          this.editor?.destroy()
-        }
-      }
-    </script>
-
-    """
-  end
-
-  # ── Function Components ────────────────────────────────────────────────────
-
-  attr :node, :map, required: true
-  attr :position, :integer, required: true
-  attr :selected_id, :integer, default: nil
-
-  defp node_block(%{node: %{node_type: "template_group"}} = assigns) do
-    ~H"""
-    <div class="space-y-1">
-      <div class={"card shadow-sm border-2 transition-colors " <>
-        if(@selected_id == @node.id,
-          do: "bg-accent/10 border-accent",
-          else: "bg-base-300 border-transparent"
-        )}>
-        <div class="flex items-center gap-2 p-3">
+    <%!-- File Upload / Library Modal --%>
+    <div :if={@upload_modal_open} class="modal modal-open">
+      <div class="modal-box max-w-lg">
+        <%!-- Tab bar --%>
+        <div role="tablist" class="tabs tabs-bordered mb-4">
           <button
-            class="btn btn-xs btn-ghost px-1 shrink-0"
-            phx-click={
-              JS.toggle(to: "#tpl-children-#{@node.id}")
-              |> JS.toggle_class("rotate-180", to: "#tpl-chevron-#{@node.id}")
-            }
+            role="tab"
             type="button"
-            title="Collapse/expand"
-          >
-            <span id={"tpl-chevron-#{@node.id}"} class="inline-block transition-transform">▾</span>
-          </button>
-          <div
-            class="flex items-center gap-2 flex-1 min-w-0 cursor-pointer"
-            phx-click="select_trial"
-            phx-value-id={@node.id}
-          >
-            <span class="badge badge-accent shrink-0">TPL</span>
-            <span class="text-sm font-medium truncate">
-              {@node.config["template_name"] || "Template"}
-            </span>
-            <span class="text-xs opacity-40">({length(@node.children)} blocks)</span>
-          </div>
-          <div class="flex items-center gap-0.5 shrink-0">
-            <button
-              class="btn btn-xs btn-ghost px-1"
-              phx-click="move_trial_up"
-              phx-value-id={@node.id}
-              type="button"
-              title="Move up"
-            >↑</button>
-            <button
-              class="btn btn-xs btn-ghost px-1"
-              phx-click="move_trial_down"
-              phx-value-id={@node.id}
-              type="button"
-              title="Move down"
-            >↓</button>
-            <button
-              class="btn btn-xs btn-ghost px-1 text-error"
-              phx-click="remove_trial"
-              phx-value-id={@node.id}
-              type="button"
-              title="Remove"
-            >✕</button>
-          </div>
+            class={["tab", if(@upload_modal_tab == :upload, do: "tab-active")]}
+            phx-click="switch_upload_tab"
+            phx-value-tab="upload"
+          >Upload new</button>
+          <button
+            role="tab"
+            type="button"
+            class={["tab", if(@upload_modal_tab == :library, do: "tab-active")]}
+            phx-click="switch_upload_tab"
+            phx-value-tab="library"
+          >Library</button>
         </div>
-      </div>
 
-      <div id={"tpl-children-#{@node.id}"} class="ml-4 pl-3 border-l-2 border-accent/30 space-y-1">
-        <%= for {child, child_pos} <- Enum.with_index(@node.children, 1) do %>
-          <.node_block node={child} position={child_pos} selected_id={@selected_id} />
-        <% end %>
-      </div>
-    </div>
-    """
-  end
-
-  defp node_block(%{node: %{node_type: "timeline"}} = assigns) do
-    ~H"""
-    <div class="space-y-1">
-      <div class={"card shadow-sm border-2 transition-colors " <>
-        if(@selected_id == @node.id,
-          do: "bg-secondary/10 border-secondary",
-          else: "bg-base-300 border-transparent"
-        )}>
-        <div class="flex items-center gap-2 p-3">
-          <button
-            class="btn btn-xs btn-ghost px-1 shrink-0"
-            phx-click={
-              JS.toggle(to: "#tl-children-#{@node.id}")
-              |> JS.toggle_class("rotate-180", to: "#tl-chevron-#{@node.id}")
-            }
-            type="button"
-            title="Collapse/expand"
+        <%!-- Upload tab --%>
+        <div :if={@upload_modal_tab == :upload}>
+          <form
+            id="file-upload-form"
+            phx-change="validate_template_file"
+            phx-submit="use_uploaded_file"
           >
-            <span id={"tl-chevron-#{@node.id}"} class="inline-block transition-transform">▾</span>
-          </button>
-          <div
-            class="flex items-center gap-2 flex-1 min-w-0 cursor-pointer"
-            phx-click="select_trial"
-            phx-value-id={@node.id}
-          >
-            <span class="badge badge-secondary shrink-0">TL</span>
-            <span class="text-sm font-medium truncate">Timeline Group</span>
-            <span class="text-xs opacity-40">({length(@node.children)} trials)</span>
-          </div>
-          <div class="flex items-center gap-0.5 shrink-0">
-            <button
-              class="btn btn-xs btn-ghost px-1"
-              phx-click="move_trial_up"
-              phx-value-id={@node.id}
-              type="button"
-              title="Move up"
-            >↑</button>
-            <button
-              class="btn btn-xs btn-ghost px-1"
-              phx-click="move_trial_down"
-              phx-value-id={@node.id}
-              type="button"
-              title="Move down"
-            >↓</button>
-            <button
-              class="btn btn-xs btn-ghost px-1 text-error"
-              phx-click="remove_trial"
-              phx-value-id={@node.id}
-              type="button"
-              title="Remove"
-            >✕</button>
-          </div>
-        </div>
-      </div>
-
-      <div id={"tl-children-#{@node.id}"} class="ml-4 pl-3 border-l-2 border-secondary/30 space-y-1">
-        <p :if={@node.children == []} class="text-xs opacity-40 py-1 italic">
-          Select this group then click a plugin to add trials here.
-        </p>
-        <%= for {child, child_pos} <- Enum.with_index(@node.children, 1) do %>
-          <.node_block node={child} position={child_pos} selected_id={@selected_id} />
-        <% end %>
-      </div>
-    </div>
-    """
-  end
-
-  defp node_block(assigns) do
-    ~H"""
-    <div class={"card shadow-sm border-2 transition-colors " <>
-      if(@selected_id == @node.id,
-        do: "bg-primary/10 border-primary",
-        else: "bg-base-200 border-transparent"
-      )}>
-      <div class="flex items-center gap-2 p-3">
-        <div
-          class="flex items-center gap-2 flex-1 min-w-0 cursor-pointer"
-          phx-click="select_trial"
-          phx-value-id={@node.id}
-        >
-          <span class="badge badge-neutral shrink-0">#{@position}</span>
-          <span class="text-sm font-medium truncate">{@node.plugin}</span>
-        </div>
-        <div class="flex items-center gap-0.5 shrink-0">
-          <button
-            class="btn btn-xs btn-ghost px-1"
-            phx-click="move_trial_up"
-            phx-value-id={@node.id}
-            type="button"
-            title="Move up"
-          >
-            ↑
-          </button>
-          <button
-            class="btn btn-xs btn-ghost px-1"
-            phx-click="move_trial_down"
-            phx-value-id={@node.id}
-            type="button"
-            title="Move down"
-          >
-            ↓
-          </button>
-          <button
-            class="btn btn-xs btn-ghost px-1 text-error"
-            phx-click="remove_trial"
-            phx-value-id={@node.id}
-            type="button"
-            title="Remove"
-          >
-            ✕
-          </button>
-        </div>
-      </div>
-    </div>
-    """
-  end
-
-  attr :param, :string, required: true
-  attr :prefix, :string, default: "config"
-  attr :spec, :map, required: true
-  attr :kind, :atom, required: true
-  attr :value, :any, default: nil
-  attr :trial_id, :any, default: nil
-
-  defp param_field(%{kind: :complex_array} = assigns) do
-    items =
-      case assigns.value do
-        list when is_list(list) -> Enum.with_index(list)
-        _ -> []
-      end
-
-    nested_params =
-      (assigns.spec["nested"] || %{})
-      |> Enum.sort()
-      |> Enum.reject(fn {_, s} -> input_kind(s) == :skip end)
-
-    assigns = assign(assigns, items: items, nested_params: nested_params)
-
-    ~H"""
-    <fieldset class="border border-base-300 rounded p-3 space-y-3">
-      <legend class="px-1 text-sm font-semibold">
-        {@param}
-        <span class="text-xs font-normal opacity-50 ml-1">array</span>
-      </legend>
-
-      <%= for {item, idx} <- @items do %>
-        <div class="border border-base-content/10 rounded p-2 space-y-2 bg-base-100">
-          <div class="flex justify-between items-center">
-            <span class="text-xs font-medium opacity-60">Item {idx + 1}</span>
-            <button
-              class="btn btn-xs btn-ghost text-error"
-              phx-click="remove_item"
-              phx-value-param={@param}
-              phx-value-index={idx}
-              type="button"
+            <div
+              class="border-2 border-dashed border-base-300 rounded-lg p-8 text-center hover:border-primary transition-colors"
+              phx-drop-target={@uploads.template_file.ref}
             >
-              ✕ remove
+              <.live_file_input upload={@uploads.template_file} class="hidden" />
+              <div :if={@uploads.template_file.entries == []}>
+                <p class="text-sm opacity-50 mb-3">Drag &amp; drop a file here, or</p>
+                <label
+                  for={@uploads.template_file.ref}
+                  class="btn btn-sm btn-outline cursor-pointer"
+                >
+                  Browse Files
+                </label>
+              </div>
+              <%= for entry <- @uploads.template_file.entries do %>
+                <div class="flex items-center gap-3 justify-center">
+                  <.icon name="hero-paper-clip" class="size-5" />
+                  <span class="font-medium text-sm">{entry.client_name}</span>
+                  <button
+                    type="button"
+                    class="btn btn-xs btn-ghost"
+                    phx-click="cancel_file_upload"
+                    phx-value-ref={entry.ref}
+                  >✕</button>
+                </div>
+                <div class="mt-3">
+                  <progress class="progress w-full" value={entry.progress} max="100" />
+                </div>
+                <%= for err <- upload_errors(@uploads.template_file, entry) do %>
+                  <p class="text-error text-xs mt-1">{upload_error_to_string(err)}</p>
+                <% end %>
+              <% end %>
+            </div>
+            <div class="modal-action">
+              <button type="button" class="btn btn-ghost" phx-click="close_upload_modal">
+                Cancel
+              </button>
+              <button
+                type="submit"
+                class="btn btn-primary"
+                disabled={@uploads.template_file.entries == []}
+              >
+                Upload and link
+              </button>
+            </div>
+          </form>
+        </div>
+
+        <%!-- Library tab --%>
+        <div :if={@upload_modal_tab == :library}>
+          <input
+            type="text"
+            class="input input-bordered input-sm w-full mb-3"
+            placeholder="Search by filename…"
+            value={@media_library_search}
+            phx-keyup="media_library_search"
+            phx-debounce="200"
+            name="search"
+          />
+          <%= if @media_library_files == [] do %>
+            <p class="text-sm opacity-40 text-center py-8">
+              {if @media_library_search == "", do: "No files uploaded yet.", else: "No files match your search."}
+            </p>
+          <% else %>
+            <div class="max-h-80 overflow-y-auto space-y-1 pr-1">
+              <%= for file <- @media_library_files do %>
+                <div class="flex items-center gap-3 p-2 rounded-lg hover:bg-base-200 group">
+                  <.icon name="hero-paper-clip" class="size-4 opacity-40 shrink-0" />
+                  <div class="flex-1 min-w-0">
+                    <p class="text-sm truncate">{file.original_name}</p>
+                    <p class="text-xs opacity-40">
+                      {Calendar.strftime(file.inserted_at, "%d %b %Y, %H:%M")}
+                    </p>
+                  </div>
+                  <button
+                    type="button"
+                    class="btn btn-xs btn-outline opacity-0 group-hover:opacity-100 transition-opacity shrink-0"
+                    phx-click="select_library_file"
+                    phx-value-ref={file.ref}
+                  >
+                    Use
+                  </button>
+                </div>
+              <% end %>
+            </div>
+          <% end %>
+          <div class="modal-action">
+            <button type="button" class="btn btn-ghost" phx-click="close_upload_modal">
+              Cancel
             </button>
           </div>
-
-          <%= for {field_name, field_spec} <- @nested_params do %>
-            <.param_field
-              param={field_name}
-              prefix={"#{@prefix}[#{@param}][#{idx}]"}
-              spec={field_spec}
-              kind={input_kind(field_spec)}
-              value={item[field_name]}
-            />
-          <% end %>
         </div>
-      <% end %>
-
-      <button
-        class="btn btn-sm btn-outline w-full"
-        phx-click="add_item"
-        phx-value-param={@param}
-        type="button"
-      >
-        + Add item
-      </button>
-    </fieldset>
-    """
-  end
-
-  defp param_field(%{kind: :bool} = assigns) do
-    ~H"""
-    <div>
-      <p class="text-sm font-medium leading-tight mb-1">{@param}</p>
-      <div class="flex items-center gap-2">
-        <input type="hidden" name={"#{@prefix}[#{@param}]"} value="false" />
-        <input
-          type="checkbox"
-          class="checkbox checkbox-sm"
-          name={"#{@prefix}[#{@param}]"}
-          value="true"
-          checked={@value == true or @value == "true"}
-        />
-        <span class="text-xs opacity-40">BOOL</span>
       </div>
+      <div class="modal-backdrop" phx-click="close_upload_modal"></div>
     </div>
+
+    </Layouts.app>
+
+
     """
   end
 
-  defp param_field(%{kind: :number} = assigns) do
-    ~H"""
-    <div class="form-control">
-      <p class="text-sm font-medium leading-tight">{@param}</p>
-      <p class="text-xs opacity-40 mt-0.5 mb-1">{@spec["type"]}</p>
-      <input
-        type="number"
-        class="input input-bordered input-sm w-full"
-        name={"#{@prefix}[#{@param}]"}
-        value={@value || ""}
-        step={if @spec["type"] == "FLOAT", do: "0.01", else: "1"}
-        placeholder={to_string(@spec["default"] || "")}
-      />
-    </div>
-    """
-  end
-
-  defp param_field(%{kind: :html} = assigns) do
-    safe_id = String.replace("tiptap-#{assigns.prefix}-#{assigns.param}", ~r/[\[\]]/, "_")
-    assigns = assign(assigns, safe_id: safe_id)
-
-    ~H"""
-    <div class="form-control">
-      <p class="text-sm font-medium leading-tight">{@param}</p>
-      <p class="text-xs opacity-40 mt-0.5 mb-1">HTML</p>
-      <div
-        id={@safe_id}
-        phx-hook=".TipTap"
-        phx-update="ignore"
-        data-field-name={"#{@prefix}[#{@param}]"}
-        data-value={@value || ""}
-        class="tiptap-editor rounded border border-base-300"
-      ></div>
-    </div>
-    """
-  end
-
-  defp param_field(%{kind: :json, param: "survey_json"} = assigns) do
-    field_name = "#{assigns.prefix}[#{assigns.param}]"
-    assigns = assign(assigns, field_name: field_name)
-
-    ~H"""
-    <div class="form-control">
-      <label class="label py-1">
-        <span class="label-text">survey_json</span>
-        <span class="label-text-alt opacity-50">Survey builder</span>
-      </label>
-      <.live_component
-        module={SurveyBuilderComponent}
-        id={"survey-builder-#{@trial_id || @prefix}"}
-        value={@value}
-        field_name={@field_name}
-      />
-    </div>
-    """
-  end
-
-  defp param_field(%{kind: :json} = assigns) do
-    json_value =
-      case assigns.value do
-        nil -> ""
-        "" -> ""
-        val when is_map(val) -> Jason.encode!(val, pretty: true)
-        val when is_binary(val) -> val
-      end
-
-    assigns = assign(assigns, json_value: json_value)
-
-    ~H"""
-    <div class="form-control">
-      <label class="label py-1">
-        <span class="label-text">{@param}</span>
-        <span class="label-text-alt opacity-50">JSON</span>
-      </label>
-      <textarea
-        class="textarea textarea-bordered textarea-sm font-mono text-xs"
-        name={"#{@prefix}[#{@param}]"}
-        rows="10"
-        placeholder={"{\n  \"elements\": []\n}"}
-      >{@json_value}</textarea>
-    </div>
-    """
-  end
-
-  defp param_field(assigns) do
-    display_value =
-      cond do
-        is_list(assigns.value) -> Enum.join(assigns.value, ", ")
-        is_nil(assigns.value) -> ""
-        true -> assigns.value
-      end
-
-    assigns = assign(assigns, display_value: display_value)
-
-    ~H"""
-    <div class="form-control">
-      <p class="text-sm font-medium leading-tight">{@param}</p>
-      <p class="text-xs opacity-40 mt-0.5 mb-1">
-        {@spec["type"]}{if @spec["array"], do: "[]", else: ""}
-      </p>
-      <input
-        type="text"
-        class="input input-bordered input-sm w-full"
-        name={"#{@prefix}[#{@param}]"}
-        value={@display_value}
-        placeholder={
-          cond do
-            @spec["type"] == "KEYS" -> "ALL_KEYS · NO_KEYS · space,arrowleft"
-            @spec["array"] -> "comma-separated values"
-            true -> to_string(@spec["default"] || "")
-          end
-        }
-      />
-    </div>
-    """
-  end
+  defp upload_error_to_string(:too_large), do: "File too large (max 2 MB)"
+  defp upload_error_to_string(:not_accepted), do: "File type not accepted"
+  defp upload_error_to_string(:too_many_files), do: "Upload one file at a time"
+  defp upload_error_to_string(_), do: "Upload error"
 end

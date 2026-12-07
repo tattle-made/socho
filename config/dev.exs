@@ -5,7 +5,7 @@ config :socho, Socho.Repo,
   username: "tattle",
   password: "weak_password",
   hostname: "localhost",
-  database: "socho_dev",
+  database: System.get_env("SOCHO_DB", "socho_dev"),
   stacktrace: true,
   show_sensitive_data_on_connection_error: true,
   pool_size: 10
@@ -90,3 +90,6 @@ config :phoenix_live_view,
 
 # Disable swoosh api client as it is only required for production adapters.
 config :swoosh, :api_client, false
+
+# SMS: use local adapter in development (logs OTP codes to console)
+config :socho, Socho.SMS, adapter: Socho.SMS.Adapters.Local
