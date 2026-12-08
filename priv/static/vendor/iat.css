@@ -11,14 +11,15 @@
    square that is centered on screen.
    ------------------------------------------------------------- */
 div:has(> p#jspsych-iat-stim) {
-  width: min(40vw, 300px) !important;
-  height: min(40vw, 300px) !important;
-  top: 28% !important;
+  width: min(60vw, 500px) !important;
+  height: min(60vw, 500px) !important;
+  top: 18% !important;
   /* left:0 right:0 margin:auto is already set inline — keep those for horizontal centering */
   display: flex !important;
   align-items: center !important;
   justify-content: center !important;
   overflow: hidden;
+  border: 2px solid #e5e5e5;
 }
 
 /* ---- Stimulus <p> element ----------------------------------- */
