@@ -17,13 +17,13 @@ var __jsPsychCustomPlugin__ = (() => {
   };
   var __toCommonJS = (mod) => __copyProps(__defProp({}, "__esModule", { value: true }), mod);
 
-  // assets/custom_plugins/example-rating/index.js
+  // custom_plugins/example-rating/index.js
   var index_exports = {};
   __export(index_exports, {
     default: () => ExampleRating
   });
 
-  // assets/custom_plugins/types.js
+  // custom_plugins/types.js
   var ParameterType = {
     BOOL: 0,
     STRING: 1,
@@ -42,7 +42,7 @@ var __jsPsychCustomPlugin__ = (() => {
     TIMELINE: 14
   };
 
-  // assets/custom_plugins/example-rating/index.js
+  // custom_plugins/example-rating/index.js
   var ExampleRating = class {
     static info = {
       name: "example-rating",

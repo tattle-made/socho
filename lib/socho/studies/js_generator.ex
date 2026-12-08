@@ -195,6 +195,11 @@ defmodule Socho.Studies.JsGenerator do
           height: auto !important;
           transform: translateY(-25%) !important;
         }
+        .iat-touch-hint { display: none; }
+        @media (hover: none) {
+          .iat-key-hint { display: none; }
+          .iat-touch-hint { display: inline; }
+        }
         """
       else
         ""

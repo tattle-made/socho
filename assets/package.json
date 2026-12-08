@@ -47,5 +47,8 @@
   },
   "devDependencies": {
     "esbuild": "0.25.4"
+  },
+  "scripts": {
+    "setup-jspsych": "node setup_jspsych.mjs"
   }
 }

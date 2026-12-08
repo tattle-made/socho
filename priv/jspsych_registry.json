@@ -1161,7 +1161,7 @@
   "preload": {
     "name": "preload",
     "version": "2.1.0",
-    "description": "",
+    "description": "![jspsych logo](http://www.jspsych.org/7.0/img/jspsych-logo.jpg)",
     "parameters": {
       "auto_preload": {
         "type": "BOOL",

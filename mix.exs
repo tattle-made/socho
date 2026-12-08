@@ -93,7 +93,7 @@ defmodule Socho.MixProject do
         "tailwind.install --if-missing",
         "esbuild.install --if-missing",
         "cmd npm install --prefix assets",
-        "cmd node assets/setup_jspsych.mjs"
+        "cmd npm run setup-jspsych --prefix assets"
       ],
       "assets.build": ["compile", "tailwind socho", "esbuild socho"],
       "assets.deploy": [

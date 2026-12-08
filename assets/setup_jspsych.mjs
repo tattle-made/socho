@@ -221,6 +221,22 @@ for (const pluginName of PLUGINS) {
     );
   }
 
+  // Patch iat-html and iat-image: inject touch-friendly instruction text alongside the
+  // keyboard key hint. CSS (iat-key-hint / iat-touch-hint) shows the appropriate variant
+  // depending on whether the device is touch-primary (@media (hover: none)).
+  if (pluginName === 'iat-html' || pluginName === 'iat-image') {
+    pluginSrc = pluginSrc.replaceAll(
+      '"<p>Press "+e.left_category_key+" for:<br> "',
+      '"<p><span class=\'iat-key-hint\'>Press "+e.left_category_key+" for:</span>' +
+      '<span class=\'iat-touch-hint\'>Tap &#8592; for:</span><br> "'
+    );
+    pluginSrc = pluginSrc.replaceAll(
+      '"<p>Press "+e.right_category_key+" for:<br> "',
+      '"<p><span class=\'iat-key-hint\'>Press "+e.right_category_key+" for:</span>' +
+      '<span class=\'iat-touch-hint\'>Tap &#8594; for:</span><br> "'
+    );
+  }
+
   writeFileSync(join(VENDOR_DIR, `${pluginName}.js`), pluginSrc);
 
   // Copy plugin CSS if present
