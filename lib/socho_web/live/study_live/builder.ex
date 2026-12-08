@@ -36,6 +36,8 @@ defmodule SochoWeb.StudyLive.Builder do
         template_group_key: 0,
         upload_modal_open: false,
         upload_modal_var_key: nil,
+        upload_modal_pair_idx: nil,
+        upload_modal_pair_slot: nil,
         upload_modal_tab: :upload,
         media_library_search: "",
         media_library_files: []
@@ -449,11 +451,16 @@ defmodule SochoWeb.StudyLive.Builder do
     end
   end
 
-  def handle_event("open_upload_modal", %{"key" => key}, socket) do
+  def handle_event("open_upload_modal", params, socket) do
+    pair_idx = params["pair-idx"] && String.to_integer(params["pair-idx"])
+    pair_slot = params["pair-slot"] && String.to_integer(params["pair-slot"])
+
     {:noreply,
      assign(socket,
        upload_modal_open: true,
-       upload_modal_var_key: key,
+       upload_modal_var_key: params["key"],
+       upload_modal_pair_idx: pair_idx,
+       upload_modal_pair_slot: pair_slot,
        upload_modal_tab: :upload,
        media_library_search: "",
        media_library_files: Socho.Media.list_files()
@@ -462,7 +469,13 @@ defmodule SochoWeb.StudyLive.Builder do
 
   def handle_event("close_upload_modal", _params, socket) do
     {:noreply,
-     assign(socket, upload_modal_open: false, upload_modal_var_key: nil, upload_modal_tab: :upload)}
+     assign(socket,
+       upload_modal_open: false,
+       upload_modal_var_key: nil,
+       upload_modal_pair_idx: nil,
+       upload_modal_pair_slot: nil,
+       upload_modal_tab: :upload
+     )}
   end
 
   def handle_event("switch_upload_tab", %{"tab" => tab}, socket) do
@@ -479,12 +492,24 @@ defmodule SochoWeb.StudyLive.Builder do
 
   def handle_event("select_library_file", %{"ref" => ref}, socket) do
     key = socket.assigns.upload_modal_var_key
+    pair_idx = socket.assigns.upload_modal_pair_idx
+    pair_slot = socket.assigns.upload_modal_pair_slot
 
     with id when not is_nil(id) <- socket.assigns.selected_trial_id,
          %{node_type: "template_group"} = node <- find_node(socket.assigns.trials, id) do
       tpl = Templates.get(node.config["template_id"])
       vars = node.config["vars"] || %{}
-      new_vars = Map.update(vars, key, [ref], &(&1 ++ [ref]))
+      new_vars =
+        if is_integer(pair_idx) do
+          Map.update(vars, key, [], fn pairs ->
+            List.update_at(pairs, pair_idx, fn pair ->
+              pair = if is_list(pair) and length(pair) >= 2, do: pair, else: ["", ""]
+              List.replace_at(pair, pair_slot, ref)
+            end)
+          end)
+        else
+          Map.update(vars, key, [ref], &(&1 ++ [ref]))
+        end
       children = tpl.build.(Socho.Uploads.resolve_vars(new_vars)) |> stamp_ids()
       new_config = %{
         "template_id" => node.config["template_id"],
@@ -501,10 +526,19 @@ defmodule SochoWeb.StudyLive.Builder do
          trials: trials,
          upload_modal_open: false,
          upload_modal_var_key: nil,
+         upload_modal_pair_idx: nil,
+         upload_modal_pair_slot: nil,
          upload_modal_tab: :upload
        )}
     else
-      _ -> {:noreply, assign(socket, upload_modal_open: false, upload_modal_var_key: nil)}
+      _ ->
+        {:noreply,
+         assign(socket,
+           upload_modal_open: false,
+           upload_modal_var_key: nil,
+           upload_modal_pair_idx: nil,
+           upload_modal_pair_slot: nil
+         )}
     end
   end
 
@@ -518,6 +552,8 @@ defmodule SochoWeb.StudyLive.Builder do
 
   def handle_event("use_uploaded_file", _params, socket) do
     key = socket.assigns.upload_modal_var_key
+    pair_idx = socket.assigns.upload_modal_pair_idx
+    pair_slot = socket.assigns.upload_modal_pair_slot
 
     uploaded_files =
       consume_uploaded_entries(socket, :template_file, fn %{path: tmp_path}, entry ->
@@ -530,7 +566,17 @@ defmodule SochoWeb.StudyLive.Builder do
              %{node_type: "template_group"} = node <- find_node(socket.assigns.trials, id) do
           tpl = Templates.get(node.config["template_id"])
           vars = node.config["vars"] || %{}
-          new_vars = Map.update(vars, key, [url], &(&1 ++ [url]))
+          new_vars =
+            if is_integer(pair_idx) do
+              Map.update(vars, key, [], fn pairs ->
+                List.update_at(pairs, pair_idx, fn pair ->
+                  pair = if is_list(pair) and length(pair) >= 2, do: pair, else: ["", ""]
+                  List.replace_at(pair, pair_slot, url)
+                end)
+              end)
+            else
+              Map.update(vars, key, [url], &(&1 ++ [url]))
+            end
           children = tpl.build.(Socho.Uploads.resolve_vars(new_vars)) |> stamp_ids()
           new_config = %{
             "template_id" => node.config["template_id"],
@@ -546,10 +592,19 @@ defmodule SochoWeb.StudyLive.Builder do
            assign(socket,
              trials: trials,
              upload_modal_open: false,
-             upload_modal_var_key: nil
+             upload_modal_var_key: nil,
+             upload_modal_pair_idx: nil,
+             upload_modal_pair_slot: nil
            )}
         else
-          _ -> {:noreply, assign(socket, upload_modal_open: false, upload_modal_var_key: nil)}
+          _ ->
+            {:noreply,
+             assign(socket,
+               upload_modal_open: false,
+               upload_modal_var_key: nil,
+               upload_modal_pair_idx: nil,
+               upload_modal_pair_slot: nil
+             )}
         end
 
       _ ->

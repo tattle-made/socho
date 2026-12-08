@@ -547,22 +547,76 @@ defmodule SochoWeb.StudyLive.BuilderComponents do
                   phx-value-index={idx}
                 >✕</button>
               </div>
-              <input
-                type="text"
-                class="input input-bordered input-sm w-full"
-                name={"vars[#{@var.key}][#{idx}][0]"}
-                value={img_a}
-                placeholder="Image A URL"
-                phx-debounce="300"
-              />
-              <input
-                type="text"
-                class="input input-bordered input-sm w-full"
-                name={"vars[#{@var.key}][#{idx}][1]"}
-                value={img_b}
-                placeholder="Image B URL"
-                phx-debounce="300"
-              />
+              <%# slot 0: Image A %>
+              <%= if String.starts_with?(img_a, "/uploads/") or String.starts_with?(img_a, "s3:") do %>
+                <div class="flex items-center gap-2 bg-base-200 rounded px-2 py-1">
+                  <.icon name="hero-paper-clip" class="size-3 opacity-50 shrink-0" />
+                  <span class="text-sm flex-1 truncate">{Path.basename(img_a)}</span>
+                  <input type="hidden" name={"vars[#{@var.key}][#{idx}][0]"} value={img_a} />
+                  <button
+                    type="button"
+                    class="btn btn-xs btn-outline shrink-0"
+                    phx-click="open_upload_modal"
+                    phx-value-key={@var.key}
+                    phx-value-pair-idx={idx}
+                    phx-value-pair-slot={0}
+                  >↑</button>
+                </div>
+              <% else %>
+                <div class="flex items-center gap-1">
+                  <input
+                    type="text"
+                    class="input input-bordered input-sm flex-1"
+                    name={"vars[#{@var.key}][#{idx}][0]"}
+                    value={img_a}
+                    placeholder="Image A URL"
+                    phx-debounce="300"
+                  />
+                  <button
+                    type="button"
+                    class="btn btn-xs btn-outline shrink-0"
+                    phx-click="open_upload_modal"
+                    phx-value-key={@var.key}
+                    phx-value-pair-idx={idx}
+                    phx-value-pair-slot={0}
+                  >↑</button>
+                </div>
+              <% end %>
+              <%# slot 1: Image B %>
+              <%= if String.starts_with?(img_b, "/uploads/") or String.starts_with?(img_b, "s3:") do %>
+                <div class="flex items-center gap-2 bg-base-200 rounded px-2 py-1">
+                  <.icon name="hero-paper-clip" class="size-3 opacity-50 shrink-0" />
+                  <span class="text-sm flex-1 truncate">{Path.basename(img_b)}</span>
+                  <input type="hidden" name={"vars[#{@var.key}][#{idx}][1]"} value={img_b} />
+                  <button
+                    type="button"
+                    class="btn btn-xs btn-outline shrink-0"
+                    phx-click="open_upload_modal"
+                    phx-value-key={@var.key}
+                    phx-value-pair-idx={idx}
+                    phx-value-pair-slot={1}
+                  >↑</button>
+                </div>
+              <% else %>
+                <div class="flex items-center gap-1">
+                  <input
+                    type="text"
+                    class="input input-bordered input-sm flex-1"
+                    name={"vars[#{@var.key}][#{idx}][1]"}
+                    value={img_b}
+                    placeholder="Image B URL"
+                    phx-debounce="300"
+                  />
+                  <button
+                    type="button"
+                    class="btn btn-xs btn-outline shrink-0"
+                    phx-click="open_upload_modal"
+                    phx-value-key={@var.key}
+                    phx-value-pair-idx={idx}
+                    phx-value-pair-slot={1}
+                  >↑</button>
+                </div>
+              <% end %>
             </div>
           <% end %>
           <button
