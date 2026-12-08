@@ -213,13 +213,7 @@ for (const pluginName of PLUGINS) {
   }
   let pluginSrc = readFileSync(browserBuild, 'utf8');
 
-  // Patch iat-image: center the stimulus div and set its dimensions.
-  if (pluginName === 'iat-image') {
-    pluginSrc = pluginSrc.replace(
-      "height: 20%; width: 100%; margin-left: auto; margin-right: auto; top: 42%; left: 0; right: 0'><img",
-      "height: 4em; width: 16em; margin-left: auto; margin-right: auto; top: 36%; left: 0; right: 0; text-align: center'><img"
-    );
-  }
+  
 
   // Patch iat-html and iat-image: inject touch-friendly instruction text alongside the
   // keyboard key hint. CSS (iat-key-hint / iat-touch-hint) shows the appropriate variant

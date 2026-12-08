@@ -1,0 +1,87 @@
+/* =============================================================
+   IAT stimulus layout overrides
+   Loaded only for studies that use iat-image or iat-html.
+   Edit this file to adjust IAT appearance.
+   ============================================================= */
+
+/* ---- Stimulus wrapper ----------------------------------------
+   The anonymous div that wraps #jspsych-iat-stim has no ID, so
+   we target it with :has(). We override jsPsych's inline
+   height:20% / width:100% / top:42% to give it a responsive
+   square that is centered on screen.
+   ------------------------------------------------------------- */
+div:has(> p#jspsych-iat-stim) {
+  width: min(40vw, 300px) !important;
+  height: min(40vw, 300px) !important;
+  top: 28% !important;
+  /* left:0 right:0 margin:auto is already set inline — keep those for horizontal centering */
+  display: flex !important;
+  align-items: center !important;
+  justify-content: center !important;
+  overflow: hidden;
+}
+
+/* ---- Stimulus <p> element ----------------------------------- */
+p#jspsych-iat-stim {
+  width: 100% !important;
+  height: 100% !important;
+  margin: 0 !important;
+  padding: 0 !important;
+  display: flex !important;
+  align-items: center !important;
+  justify-content: center !important;
+  /* text stimulus styling */
+  font-size: clamp(1.5rem, 4vw, 2.5rem) !important;
+  font-weight: bold !important;
+  text-align: center !important;
+}
+
+/* ---- Image inside stimulus ---------------------------------- */
+#jspsych-iat-stim img {
+  width: 100% !important;
+  height: 100% !important;
+  object-fit: contain !important;
+  display: block !important;
+}
+
+/* ---- "Press any key" instruction text ----------------------
+   jsPsych positions this with position:relative top:300px which
+   is a fixed pixel value and overflows on small screens.
+   Override to absolute + percentage so it scales.
+   ------------------------------------------------------------- */
+#wrongImgID {
+  position: absolute !important;
+  top: 80% !important;
+  left: 10% !important;
+  right: 10% !important;
+  text-align: center !important;
+}
+
+/* ---- Category labels (mobile) ------------------------------ */
+/* On small screens the labels compress to fit alongside the stimulus. */
+@media (max-width: 768px) {
+  #trial_left_align {
+    top: 8em !important;
+    left: 8px !important;
+    font-size: clamp(0.6rem, 2vw, 0.8rem) !important;
+    max-width: 40% !important;
+    line-height: 1.3 !important;
+  }
+  #trial_right_align {
+    top: 8em !important;
+    right: 8px !important;
+    font-size: clamp(0.6rem, 2vw, 0.8rem) !important;
+    max-width: 40% !important;
+    text-align: right !important;
+    line-height: 1.3 !important;
+  }
+}
+
+/* ---- Touch / keyboard instruction hints ------------------- */
+/* Show "Tap ← for:" on touch-primary devices, "Press e for:" otherwise. */
+.iat-touch-hint { display: none; }
+
+@media (hover: none) {
+  .iat-key-hint   { display: none; }
+  .iat-touch-hint { display: inline; }
+}

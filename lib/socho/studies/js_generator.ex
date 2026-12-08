@@ -104,17 +104,22 @@ defmodule Socho.Studies.JsGenerator do
   @custom_base "/vendor/custom"
 
   def required_stylesheets(study) do
+    plugins = collect_plugins(study.trials)
+
     survey_css =
-      if "survey" in collect_plugins(study.trials),
+      if "survey" in plugins,
         do: ["#{@jspsych_base}/survey.css"],
         else: []
 
-    ["#{@jspsych_base}/jspsych.css"] ++ survey_css
+    iat_css =
+      if "iat-image" in plugins or "iat-html" in plugins,
+        do: ["/vendor/iat.css"],
+        else: []
+
+    ["#{@jspsych_base}/jspsych.css"] ++ survey_css ++ iat_css
   end
 
   def required_inline_css(study) do
-    plugins = collect_plugins(study.trials)
-
     tsb_css =
       if collect_tsb_layouts(study.trials) != [] do
         """
@@ -162,50 +167,7 @@ defmodule Socho.Studies.JsGenerator do
         ""
       end
 
-    iat_css =
-      if "iat-image" in plugins or "iat-html" in plugins do
-        """
-        @media (max-width: 768px) {
-          #trial_left_align {
-            top: 8em !important;
-            left: 8px !important;
-            font-size: clamp(0.6rem, 2vw, 0.8rem) !important;
-            max-width: 40% !important;
-            line-height: 1.3 !important;
-          }
-          #trial_right_align {
-            top: 8em !important;
-            right: 8px !important;
-            font-size: clamp(0.6rem, 2vw, 0.8rem) !important;
-            max-width: 40% !important;
-            text-align: right !important;
-            line-height: 1.3 !important;
-          }
-        }
-        #jspsych-iat-stim {
-          display: flex !important;
-          justify-content: center !important;
-          align-items: center !important;
-          min-height: 50vh !important;
-        }
-        #jspsych-iat-stim img {
-          max-height: 50vh !important;
-          max-width: 90% !important;
-          width: auto !important;
-          height: auto !important;
-          transform: translateY(-25%) !important;
-        }
-        .iat-touch-hint { display: none; }
-        @media (hover: none) {
-          .iat-key-hint { display: none; }
-          .iat-touch-hint { display: inline; }
-        }
-        """
-      else
-        ""
-      end
-
-    tsb_css <> iat_css
+    tsb_css
   end
 
   def required_scripts(study) do
