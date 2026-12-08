@@ -75,10 +75,17 @@ for (const { name, pkg } of EXTENSIONS) {
   const outPath = join(VENDOR_DIR, `${name}.js`);
   let src = readFileSync(browserBuild, 'utf8');
 
-  // Patch: also fire mousedown/mouseup so buttons work with mouse clicks (not just touch).
+  // Patch: add mousedown/mouseup for desktop mouse clicks, and call preventDefault() on
+  // touchstart/touchend to suppress the browser's synthesized ghost mousedown events.
+  // Without preventDefault(), a touch tap fires touchstart (ending trial N) and then a
+  // synthetic mousedown ~300ms later that gets picked up by trial N+1, advancing two steps
+  // and validating the response against the wrong stimulus (issues #36, #37).
   src = src.replace(
-    'addEventListener("touchend",a.end_listener.bind(a),!1),b.appendChild(a.div)',
-    'addEventListener("touchend",a.end_listener.bind(a),!1),' +
+    'addEventListener("touchstart",a.start_listener.bind(a),!1),' +
+    'a.div.addEventListener("touchend",a.end_listener.bind(a),!1),' +
+    'b.appendChild(a.div)',
+    'addEventListener("touchstart",function(e){e.preventDefault();a.start_listener()},{passive:false}),' +
+    'a.div.addEventListener("touchend",function(e){e.preventDefault();a.end_listener()},{passive:false}),' +
     'a.div.addEventListener("mousedown",a.start_listener.bind(a),!1),' +
     'a.div.addEventListener("mouseup",a.end_listener.bind(a),!1),' +
     'b.appendChild(a.div)'
